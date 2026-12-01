@@ -7,7 +7,7 @@
  *
  * Variables d'environnement (à régler dans Render > Environment) :
  *   HF_TOKEN     Jeton gratuit Hugging Face (lecture). Active le moteur gratuit.
- *   HF_SPACE     Space Gradio à utiliser (défaut : Lightricks/ltx-2)
+ *   HF_SPACE     Space Gradio à utiliser (défaut : Wan-AI/Wan-2.2-5B)
  *   HF_API_NAME  Nom du point d'entrée du Space (défaut : /generate_video)
  *   HF_EXTRA     JSON optionnel pour ajouter/remplacer des paramètres du Space
  *   FAL_KEY      Clé fal (optionnelle, moteur de secours)
@@ -27,7 +27,9 @@ const PORT = process.env.PORT || 3000;
 const ACCESS_CODE = process.env.ACCESS_CODE || '';
 const DAILY_LIMIT = parseInt(process.env.DAILY_LIMIT || '5', 10);
 const HF_TOKEN = process.env.HF_TOKEN || '';
-const HF_SPACE = process.env.HF_SPACE || 'Lightricks/ltx-2';
+const HF_SPACE = process.env.HF_SPACE || 'Wan-AI/Wan-2.2-5B';
+const HF_HEIGHT = parseInt(process.env.HF_HEIGHT || '1024', 10);
+const HF_WIDTH = parseInt(process.env.HF_WIDTH || '576', 10);
 const HF_API_NAME = process.env.HF_API_NAME || '/generate_video';
 const FAL_KEY = process.env.FAL_KEY || '';
 const FAL_MODEL = process.env.FAL_MODEL || 'fal-ai/wan/v2.1/1.3b/text-to-video';
@@ -66,7 +68,7 @@ function friendlyError(err) {
   if (/402|credit|balance|billing|exhausted/i.test(raw)) {
     return 'Plus de crédits chez le moteur. Utilise le moteur gratuit Hugging Face (HF_TOKEN).';
   }
-  if (/not found|404|sleeping|runtime error|paused/i.test(raw)) {
+  if (/resolve app config|not found|404|sleeping|runtime error|paused|building/i.test(raw)) {
     return "Le Space Hugging Face est introuvable, en pause ou en erreur. Change HF_SPACE dans Render ou réessaie plus tard.";
   }
   return raw.slice(0, 300);
@@ -85,16 +87,28 @@ async function runHf(job) {
   const app = await Client.connect(HF_SPACE, { token: HF_TOKEN });
   let extra = {};
   try { extra = process.env.HF_EXTRA ? JSON.parse(process.env.HF_EXTRA) : {}; } catch (e) { /* ignoré */ }
-  const params = Object.assign({
-    input_image: null,
+  // Valeurs connues, selon le nom des paramètres du Space (les Spaces n'utilisent pas tous les mêmes noms)
+  const known = {
+    image: null, input_image: null, image_input: null,
     prompt: job.prompt,
-    duration: job.duration,
-    enhance_prompt: false,
     negative_prompt: NEGATIVE,
+    duration: job.duration, duration_seconds: job.duration,
+    height: HF_HEIGHT, width: HF_WIDTH,
+    enhance_prompt: false,
     randomize_seed: true,
-    height: 768,
-    width: 512
-  }, extra);
+    seed: Math.floor(Math.random() * 1000000)
+  };
+  // On n'envoie que les paramètres que ce Space accepte : les autres gardent leur valeur par défaut
+  let names = null;
+  try {
+    const info = await app.view_api();
+    const ep = (info.named_endpoints || {})[HF_API_NAME] || {};
+    names = (ep.parameters || []).map((p) => p.parameter_name);
+  } catch (e) { /* on enverra tout */ }
+  const params = {};
+  for (const k of Object.keys(known)) if (!names || names.includes(k)) params[k] = known[k];
+  Object.assign(params, extra);
+  console.log('[hf] ' + HF_SPACE + ' ' + HF_API_NAME + ' paramètres :', Object.keys(params).join(', '));
 
   const sub = app.submit(HF_API_NAME, params);
   for await (const msg of sub) {
@@ -281,3 +295,4 @@ setInterval(async () => {
 }, 30 * 60 * 1000).unref();
 
 server.listen(PORT, () => console.log('TÉNÉRÉ AI VIDEO : port ' + PORT + ' | moteur : ' + ENGINE));
+
