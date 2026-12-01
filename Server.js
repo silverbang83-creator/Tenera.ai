@@ -1,0 +1,283 @@
+'use strict';
+/**
+ * TÉNÉRÉ AI VIDEO : serveur
+ * - Sert le site (dossier public/)
+ * - Garde les clés secrètes côté serveur (jamais dans le navigateur)
+ * - Lance la génération vidéo chez un moteur : Hugging Face (gratuit) ou fal (payant après crédits)
+ *
+ * Variables d'environnement (à régler dans Render > Environment) :
+ *   HF_TOKEN     Jeton gratuit Hugging Face (lecture). Active le moteur gratuit.
+ *   HF_SPACE     Space Gradio à utiliser (défaut : Lightricks/ltx-2)
+ *   HF_API_NAME  Nom du point d'entrée du Space (défaut : /generate_video)
+ *   HF_EXTRA     JSON optionnel pour ajouter/remplacer des paramètres du Space
+ *   FAL_KEY      Clé fal (optionnelle, moteur de secours)
+ *   FAL_MODEL    Modèle fal (défaut : fal-ai/wan/v2.1/1.3b/text-to-video)
+ *   ENGINE       "hf" ou "fal" pour forcer un moteur (sinon choisi automatiquement)
+ *   ACCESS_CODE  Code d'accès demandé aux visiteurs (recommandé)
+ *   DAILY_LIMIT  Nombre max de vidéos par jour pour tout le site (défaut : 5)
+ */
+const http = require('http');
+const fs = require('fs');
+const fsp = fs.promises;
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+
+const PORT = process.env.PORT || 3000;
+const ACCESS_CODE = process.env.ACCESS_CODE || '';
+const DAILY_LIMIT = parseInt(process.env.DAILY_LIMIT || '5', 10);
+const HF_TOKEN = process.env.HF_TOKEN || '';
+const HF_SPACE = process.env.HF_SPACE || 'Lightricks/ltx-2';
+const HF_API_NAME = process.env.HF_API_NAME || '/generate_video';
+const FAL_KEY = process.env.FAL_KEY || '';
+const FAL_MODEL = process.env.FAL_MODEL || 'fal-ai/wan/v2.1/1.3b/text-to-video';
+const ENGINE = (process.env.ENGINE || (HF_TOKEN ? 'hf' : FAL_KEY ? 'fal' : 'none')).toLowerCase();
+
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const VIDEO_DIR = path.join(os.tmpdir(), 'tenere-videos');
+fs.mkdirSync(VIDEO_DIR, { recursive: true });
+
+const MAX_DURATION = ENGINE === 'hf' ? 10 : ENGINE === 'fal' ? 5 : 10;
+const MAX_QUEUE = 3;
+const NEGATIVE =
+  'static image, slideshow, frozen frame, still pose, blurry, low quality, distorted body, extra limbs, text, watermark, visible face';
+
+const jobs = new Map();
+const queue = [];
+let running = false;
+let usage = { day: today(), count: 0 };
+
+function today() { return new Date().toISOString().slice(0, 10); }
+function remainingToday() {
+  if (usage.day !== today()) usage = { day: today(), count: 0 };
+  return Math.max(0, DAILY_LIMIT - usage.count);
+}
+
+/* ---------- Moteurs ---------- */
+
+function friendlyError(err) {
+  const raw = String((err && (err.message || err.detail)) || err || 'Erreur inconnue');
+  if (/quota|ZeroGPU|exceeded/i.test(raw)) {
+    return "Le quota gratuit de calcul GPU est épuisé pour aujourd'hui (Hugging Face). Réessaie demain, ou utilise un autre compte/jeton.";
+  }
+  if (/401|403|token|unauthorized|forbidden/i.test(raw)) {
+    return 'Accès refusé par le moteur : vérifie le jeton (HF_TOKEN ou FAL_KEY) dans Render.';
+  }
+  if (/402|credit|balance|billing|exhausted/i.test(raw)) {
+    return 'Plus de crédits chez le moteur. Utilise le moteur gratuit Hugging Face (HF_TOKEN).';
+  }
+  if (/not found|404|sleeping|runtime error|paused/i.test(raw)) {
+    return "Le Space Hugging Face est introuvable, en pause ou en erreur. Change HF_SPACE dans Render ou réessaie plus tard.";
+  }
+  return raw.slice(0, 300);
+}
+
+async function saveVideo(url, headers) {
+  const res = await fetch(url, { headers });
+  if (!res.ok) throw new Error('Téléchargement de la vidéo impossible (' + res.status + ')');
+  const file = crypto.randomBytes(8).toString('hex') + '.mp4';
+  await fsp.writeFile(path.join(VIDEO_DIR, file), Buffer.from(await res.arrayBuffer()));
+  return '/videos/' + file;
+}
+
+async function runHf(job) {
+  const { Client } = await import('@gradio/client');
+  const app = await Client.connect(HF_SPACE, { token: HF_TOKEN });
+  let extra = {};
+  try { extra = process.env.HF_EXTRA ? JSON.parse(process.env.HF_EXTRA) : {}; } catch (e) { /* ignoré */ }
+  const params = Object.assign({
+    input_image: null,
+    prompt: job.prompt,
+    duration: job.duration,
+    enhance_prompt: false,
+    negative_prompt: NEGATIVE,
+    randomize_seed: true,
+    height: 768,
+    width: 512
+  }, extra);
+
+  const sub = app.submit(HF_API_NAME, params);
+  for await (const msg of sub) {
+    if (msg.type === 'status') {
+      if (msg.stage === 'error') throw new Error(msg.message || 'Erreur du moteur');
+      if (msg.stage === 'pending') {
+        job.message = typeof msg.position === 'number'
+          ? 'File d\'attente chez le moteur : position ' + (msg.position + 1)
+          : 'En attente d\'un processeur graphique…';
+      } else if (msg.stage === 'generating') {
+        job.message = 'Génération en cours chez le moteur…';
+      }
+    } else if (msg.type === 'data') {
+      const out = msg.data && msg.data[0];
+      const url = out && (out.url || (out.video && out.video.url));
+      if (!url) throw new Error("Le moteur n'a renvoyé aucune vidéo.");
+      job.message = 'Récupération de la vidéo…';
+      return saveVideo(url, HF_TOKEN ? { Authorization: 'Bearer ' + HF_TOKEN } : {});
+    }
+  }
+  throw new Error("Le moteur s'est arrêté sans résultat.");
+}
+
+async function runFal(job) {
+  const { fal } = await import('@fal-ai/client');
+  fal.config({ credentials: FAL_KEY });
+  job.message = 'Génération en cours chez fal…';
+  const result = await fal.subscribe(FAL_MODEL, {
+    input: { prompt: job.prompt, negative_prompt: NEGATIVE, aspect_ratio: '9:16', resolution: '480p' },
+    logs: false,
+    onQueueUpdate: (u) => {
+      if (u.status === 'IN_QUEUE') job.message = 'En file d\'attente chez fal…';
+      if (u.status === 'IN_PROGRESS') job.message = 'Génération en cours chez fal…';
+    }
+  });
+  const url = result && result.data && result.data.video && result.data.video.url;
+  if (!url) throw new Error("fal n'a renvoyé aucune vidéo.");
+  job.message = 'Récupération de la vidéo…';
+  return saveVideo(url, {});
+}
+
+async function processQueue() {
+  if (running) return;
+  const job = queue.shift();
+  if (!job) return;
+  running = true;
+  job.status = 'running';
+  job.message = 'Démarrage…';
+  job.startedAt = Date.now();
+  try {
+    job.videoUrl = ENGINE === 'fal' ? await runFal(job) : await runHf(job);
+    job.status = 'done';
+    job.message = 'Vidéo prête.';
+  } catch (err) {
+    job.status = 'error';
+    job.error = friendlyError(err);
+    usage.count = Math.max(0, usage.count - 1); // échec : on rend le crédit du jour
+    console.error('[job ' + job.id + ']', err && err.message ? err.message : err);
+  } finally {
+    running = false;
+    processQueue();
+  }
+}
+
+/* ---------- HTTP ---------- */
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8',
+  '.mp4': 'video/mp4', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon'
+};
+
+function sendJson(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(body);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', (c) => { data += c; if (data.length > 20000) { reject(new Error('Requête trop grande')); req.destroy(); } });
+    req.on('end', () => { try { resolve(data ? JSON.parse(data) : {}); } catch (e) { reject(new Error('JSON invalide')); } });
+    req.on('error', reject);
+  });
+}
+
+function serveFile(req, res, dir, rel, extraHeaders) {
+  const full = path.normalize(path.join(dir, rel));
+  if (!full.startsWith(dir + path.sep) && full !== dir) { res.writeHead(403); return res.end('Interdit'); }
+  fs.stat(full, (err, st) => {
+    if (err || !st.isFile()) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Introuvable'); }
+    const type = MIME[path.extname(full).toLowerCase()] || 'application/octet-stream';
+    const headers = Object.assign({ 'Content-Type': type }, extraHeaders || {});
+    const range = req.headers.range;
+    if (type === 'video/mp4' && range) {
+      const m = /bytes=(\d*)-(\d*)/.exec(range);
+      const start = m && m[1] ? parseInt(m[1], 10) : 0;
+      const end = m && m[2] ? Math.min(parseInt(m[2], 10), st.size - 1) : st.size - 1;
+      res.writeHead(206, Object.assign(headers, {
+        'Content-Range': 'bytes ' + start + '-' + end + '/' + st.size,
+        'Accept-Ranges': 'bytes', 'Content-Length': end - start + 1
+      }));
+      return fs.createReadStream(full, { start, end }).pipe(res);
+    }
+    res.writeHead(200, Object.assign(headers, { 'Content-Length': st.size, 'Accept-Ranges': 'bytes' }));
+    fs.createReadStream(full).pipe(res);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    const p = decodeURIComponent(url.pathname);
+
+    if (req.method === 'GET' && p === '/api/status') {
+      return sendJson(res, 200, {
+        engine: ENGINE,
+        engineLabel: ENGINE === 'hf' ? 'Hugging Face (gratuit)' : ENGINE === 'fal' ? 'fal' : 'aucun',
+        accessCodeRequired: !!ACCESS_CODE,
+        maxDuration: MAX_DURATION,
+        remainingToday: remainingToday(),
+        dailyLimit: DAILY_LIMIT
+      });
+    }
+
+    if (req.method === 'POST' && p === '/api/generate') {
+      if (ENGINE === 'none') {
+        return sendJson(res, 503, { error: "Aucun moteur vidéo n'est configuré sur le serveur. Ajoute HF_TOKEN dans Render (voir le guide)." });
+      }
+      const body = await readBody(req);
+      if (ACCESS_CODE && body.code !== ACCESS_CODE) return sendJson(res, 401, { error: "Code d'accès incorrect." });
+      const prompt = String(body.prompt || '').trim().slice(0, 1500);
+      if (prompt.length < 5) return sendJson(res, 400, { error: 'Écris une description un peu plus longue.' });
+      let duration = Math.round(Number(body.duration) || 5);
+      duration = Math.min(Math.max(duration, 1), MAX_DURATION);
+      if (remainingToday() <= 0) return sendJson(res, 429, { error: "Limite du jour atteinte (" + DAILY_LIMIT + " vidéos). Reviens demain." });
+      if (queue.length >= MAX_QUEUE) return sendJson(res, 429, { error: 'Trop de demandes en attente. Réessaie dans quelques minutes.' });
+
+      usage.count += 1;
+      const job = { id: crypto.randomBytes(6).toString('hex'), prompt, duration, status: 'queued', message: 'En attente…', createdAt: Date.now() };
+      jobs.set(job.id, job);
+      queue.push(job);
+      processQueue();
+      return sendJson(res, 202, { id: job.id });
+    }
+
+    if (req.method === 'GET' && p.startsWith('/api/jobs/')) {
+      const job = jobs.get(p.slice('/api/jobs/'.length));
+      if (!job) return sendJson(res, 404, { error: 'Tâche introuvable (le serveur a peut-être redémarré).' });
+      return sendJson(res, 200, {
+        id: job.id, status: job.status, message: job.message, error: job.error || null,
+        videoUrl: job.videoUrl || null, position: queue.indexOf(job) + 1,
+        elapsed: Math.round((Date.now() - (job.startedAt || job.createdAt)) / 1000)
+      });
+    }
+
+    if (req.method === 'GET' && p.startsWith('/videos/')) {
+      const name = p.slice('/videos/'.length);
+      const dl = url.searchParams.get('dl') ? { 'Content-Disposition': 'attachment; filename="tenere-video.mp4"' } : {};
+      return serveFile(req, res, VIDEO_DIR, name, dl);
+    }
+
+    if (req.method === 'GET') {
+      return serveFile(req, res, PUBLIC_DIR, p === '/' ? 'index.html' : p.replace(/^\//, ''));
+    }
+
+    res.writeHead(405); res.end();
+  } catch (err) {
+    sendJson(res, 400, { error: err.message || 'Erreur' });
+  }
+});
+
+// Nettoyage : supprime les vidéos et tâches de plus de 6 h
+setInterval(async () => {
+  const limit = Date.now() - 6 * 3600 * 1000;
+  for (const [id, j] of jobs) if (j.createdAt < limit && j.status !== 'running') jobs.delete(id);
+  try {
+    for (const f of await fsp.readdir(VIDEO_DIR)) {
+      const full = path.join(VIDEO_DIR, f);
+      if ((await fsp.stat(full)).mtimeMs < limit) await fsp.unlink(full);
+    }
+  } catch (e) { /* ignoré */ }
+}, 30 * 60 * 1000).unref();
+
+server.listen(PORT, () => console.log('TÉNÉRÉ AI VIDEO : port ' + PORT + ' | moteur : ' + ENGINE));
