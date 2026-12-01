@@ -7,7 +7,7 @@
  *
  * Variables d'environnement (à régler dans Render > Environment) :
  *   HF_TOKEN     Jeton gratuit Hugging Face (lecture). Active le moteur gratuit.
- *   HF_SPACE     Space Gradio à utiliser (défaut : Wan-AI/Wan-2.2-5B)
+ *   HF_SPACE     Space(s) Gradio à utiliser, séparés par des virgules (essayés dans l'ordre)
  *   HF_API_NAME  Nom du point d'entrée du Space (défaut : /generate_video)
  *   HF_EXTRA     JSON optionnel pour ajouter/remplacer des paramètres du Space
  *   FAL_KEY      Clé fal (optionnelle, moteur de secours)
@@ -27,10 +27,12 @@ const PORT = process.env.PORT || 3000;
 const ACCESS_CODE = process.env.ACCESS_CODE || '';
 const DAILY_LIMIT = parseInt(process.env.DAILY_LIMIT || '5', 10);
 const HF_TOKEN = process.env.HF_TOKEN || '';
-const HF_SPACE = process.env.HF_SPACE || 'Wan-AI/Wan-2.2-5B';
+// Liste de Spaces essayés dans l'ordre (séparés par des virgules). Le premier qui répond est utilisé.
+const HF_SPACES = (process.env.HF_SPACE || 'Wan-AI/Wan-2.2-5B,rahul7star/Wan-2.2-5B,luca115/wan2-2-5b-fast-t2v-i2v-t2i,alexl1973/Wan-2.2-5B')
+  .split(',').map((x) => x.trim()).filter(Boolean);
 const HF_HEIGHT = parseInt(process.env.HF_HEIGHT || '1024', 10);
 const HF_WIDTH = parseInt(process.env.HF_WIDTH || '576', 10);
-const HF_API_NAME = process.env.HF_API_NAME || '/generate_video';
+const HF_API_NAME = process.env.HF_API_NAME || ''; // vide = détecté automatiquement
 const FAL_KEY = process.env.FAL_KEY || '';
 const FAL_MODEL = process.env.FAL_MODEL || 'fal-ai/wan/v2.1/1.3b/text-to-video';
 const ENGINE = (process.env.ENGINE || (HF_TOKEN ? 'hf' : FAL_KEY ? 'fal' : 'none')).toLowerCase();
@@ -59,6 +61,7 @@ function remainingToday() {
 
 function friendlyError(err) {
   const raw = String((err && (err.message || err.detail)) || err || 'Erreur inconnue');
+  if (/^Aucun moteur/.test(raw)) return raw.slice(0, 600);
   if (/quota|ZeroGPU|exceeded/i.test(raw)) {
     return "Le quota gratuit de calcul GPU est épuisé pour aujourd'hui (Hugging Face). Réessaie demain, ou utilise un autre compte/jeton.";
   }
@@ -82,12 +85,30 @@ async function saveVideo(url, headers) {
   return '/videos/' + file;
 }
 
-async function runHf(job) {
+async function trySpace(job, space) {
   const { Client } = await import('@gradio/client');
-  const app = await Client.connect(HF_SPACE, { token: HF_TOKEN });
+  job.message = 'Connexion au moteur (' + space + ')…';
+  const app = await Client.connect(space, { token: HF_TOKEN });
+
   let extra = {};
   try { extra = process.env.HF_EXTRA ? JSON.parse(process.env.HF_EXTRA) : {}; } catch (e) { /* ignoré */ }
-  // Valeurs connues, selon le nom des paramètres du Space (les Spaces n'utilisent pas tous les mêmes noms)
+
+  // Cherche le point d'entrée qui accepte un "prompt"
+  let apiName = HF_API_NAME;
+  let names = null;
+  try {
+    const info = await app.view_api();
+    const eps = info.named_endpoints || {};
+    const list = Object.keys(eps);
+    const wanted = apiName || list.find((n) => (eps[n].parameters || []).some((p) => p.parameter_name === 'prompt'));
+    if (wanted && eps[wanted]) {
+      apiName = wanted;
+      names = (eps[wanted].parameters || []).map((p) => p.parameter_name);
+    }
+  } catch (e) { /* on tentera quand même */ }
+  if (!apiName) apiName = '/generate_video';
+
+  // Valeurs connues, selon le nom des paramètres de ce Space
   const known = {
     image: null, input_image: null, image_input: null,
     prompt: job.prompt,
@@ -98,19 +119,12 @@ async function runHf(job) {
     randomize_seed: true,
     seed: Math.floor(Math.random() * 1000000)
   };
-  // On n'envoie que les paramètres que ce Space accepte : les autres gardent leur valeur par défaut
-  let names = null;
-  try {
-    const info = await app.view_api();
-    const ep = (info.named_endpoints || {})[HF_API_NAME] || {};
-    names = (ep.parameters || []).map((p) => p.parameter_name);
-  } catch (e) { /* on enverra tout */ }
   const params = {};
   for (const k of Object.keys(known)) if (!names || names.includes(k)) params[k] = known[k];
   Object.assign(params, extra);
-  console.log('[hf] ' + HF_SPACE + ' ' + HF_API_NAME + ' paramètres :', Object.keys(params).join(', '));
+  console.log('[hf] ' + space + ' ' + apiName + ' paramètres : ' + Object.keys(params).join(', '));
 
-  const sub = app.submit(HF_API_NAME, params);
+  const sub = app.submit(apiName, params);
   for await (const msg of sub) {
     if (msg.type === 'status') {
       if (msg.stage === 'error') throw new Error(msg.message || 'Erreur du moteur');
@@ -122,14 +136,29 @@ async function runHf(job) {
         job.message = 'Génération en cours chez le moteur…';
       }
     } else if (msg.type === 'data') {
-      const out = msg.data && msg.data[0];
-      const url = out && (out.url || (out.video && out.video.url));
+      const first = Array.isArray(msg.data) ? msg.data[0] : msg.data;
+      const url = first && (first.url || (first.video && first.video.url));
       if (!url) throw new Error("Le moteur n'a renvoyé aucune vidéo.");
       job.message = 'Récupération de la vidéo…';
       return saveVideo(url, HF_TOKEN ? { Authorization: 'Bearer ' + HF_TOKEN } : {});
     }
   }
   throw new Error("Le moteur s'est arrêté sans résultat.");
+}
+
+async function runHf(job) {
+  const errors = [];
+  for (const space of HF_SPACES) {
+    try {
+      return await trySpace(job, space);
+    } catch (err) {
+      const msg = String((err && (err.message || err.detail)) || err);
+      console.error('[hf] ' + space + ' : ' + msg);
+      if (/quota|exceeded/i.test(msg)) throw err; // inutile d'essayer un autre Space
+      errors.push(space + ' : ' + msg.slice(0, 80));
+    }
+  }
+  throw new Error('Aucun moteur disponible pour le moment. Détail : ' + errors.join(' | '));
 }
 
 async function runFal(job) {
@@ -295,4 +324,5 @@ setInterval(async () => {
 }, 30 * 60 * 1000).unref();
 
 server.listen(PORT, () => console.log('TÉNÉRÉ AI VIDEO : port ' + PORT + ' | moteur : ' + ENGINE));
+
 
