@@ -326,7 +326,9 @@
     .then(function(r){ return r.json().then(function(j){ return {ok:r.ok,j:j}; }); })
     .then(function(res){
       if(!res.ok) throw new Error(res.j.error||'Erreur');
-      poll(res.j.id, prompt);
+      var meta={id:res.j.id,prompt:prompt,title:$('prompt').value.trim()||prompt,style:STYLES[state.style].label,duration:state.duration};
+      try{ localStorage.setItem('tenere_job', JSON.stringify(meta)); }catch(e){}
+      poll(meta);
     })
     .catch(function(e){
       setStatus('ko','Génération échouée',e.message);
@@ -335,29 +337,49 @@
     });
   });
 
-  function poll(id, prompt){
+  function clearJob(){ try{ localStorage.removeItem('tenere_job'); }catch(e){} }
+
+  function poll(meta){
+    var fails=0;
+    state.busy=true; $('go').disabled=true; $('go').textContent='Génération en cours…';
     var timer=setInterval(function(){
-      fetch('/api/jobs/'+id).then(function(r){ return r.json(); }).then(function(j){
-        if (j.error && !j.status){ throw new Error(j.error); }
-        var entry={id:id,prompt:prompt,title:$('prompt').value.trim()||prompt,style:STYLES[state.style].label,duration:state.duration,date:new Date().toLocaleString('fr-FR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})};
+      fetch('/api/jobs/'+meta.id).then(function(r){ return r.json(); }).then(function(j){
+        fails=0;
+        if (j.error && !j.status){ var er=new Error(j.error); er.fatal=true; throw er; }
+        var entry={id:meta.id,prompt:meta.prompt,title:meta.title,style:meta.style,duration:meta.duration,date:new Date().toLocaleString('fr-FR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})};
         if (j.status==='queued'){ setStatus('run','En attente…','Position dans la file : '+(j.position||1)); }
-        else if (j.status==='running'){ setStatus('run','Génération en cours… '+j.elapsed+' s',(j.message||'')+' Ne ferme pas la page.'); }
+        else if (j.status==='running'){ setStatus('run','Génération en cours… '+j.elapsed+' s',(j.message||'')+' Tu peux garder cette page ouverte.'); }
         else if (j.status==='done'){
-          clearInterval(timer); entry.status='done'; entry.videoUrl=j.videoUrl;
+          clearInterval(timer); clearJob(); entry.status='done'; entry.videoUrl=j.videoUrl;
           setStatus('ok','Vidéo prête','Tu peux la regarder et la télécharger.'); showVideo(j.videoUrl); addHist(entry); finish();
         } else if (j.status==='error'){
-          clearInterval(timer); entry.status='error'; entry.error=j.error;
+          clearInterval(timer); clearJob(); entry.status='error'; entry.error=j.error;
           setStatus('ko','Génération échouée',j.error); $('player').textContent='Aucune vidéo'; addHist(entry); finish();
         }
       }).catch(function(e){
-        clearInterval(timer); setStatus('ko','Connexion perdue',e.message||'Réessaie.'); $('player').textContent='Aucune vidéo'; finish();
+        fails++;
+        if (!(e && e.fatal) && fails<40){
+          setStatus('run','Connexion coupée…','Nouvelle tentative automatique ('+fails+'). Ta vidéo continue de se générer.');
+          return;
+        }
+        clearInterval(timer); clearJob();
+        setStatus('ko','Tâche perdue',(e&&e.fatal)?e.message:'Impossible de joindre le serveur. Recharge la page et réessaie.');
+        $('player').textContent='Aucune vidéo'; finish();
       });
     }, 3000);
   }
 
+  // Reprend automatiquement une génération en cours si la page a été rechargée ou mise en veille
+  function resume(){
+    var raw=null; try{ raw=localStorage.getItem('tenere_job'); }catch(e){}
+    if(!raw) return;
+    try{ var meta=JSON.parse(raw); if(meta && meta.id){ setStatus('run','Reprise de ta génération…',''); poll(meta); } }catch(e){ clearJob(); }
+  }
+
   try{ $('code').value=sessionStorage.getItem('tenere_code')||''; }catch(e){}
-  renderStyles(); renderDurations(); loadHist(); renderHist(); loadStatus();
+  renderStyles(); renderDurations(); loadHist(); renderHist(); loadStatus(); resume();
 })();
 </script>
 </body>
 </html>
+
