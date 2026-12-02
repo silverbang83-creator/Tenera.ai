@@ -357,7 +357,12 @@ setInterval(async () => {
   } catch (e) { /* ignoré */ }
 }, 30 * 60 * 1000).unref();
 
+// Une erreur imprévue dans un moteur ne doit jamais arrêter tout le serveur
+process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e && e.message ? e.message : e));
+process.on('uncaughtException', (e) => console.error('[uncaughtException]', e && e.message ? e.message : e));
+
 server.listen(PORT, () => console.log('TÉNÉRÉ AI VIDEO : port ' + PORT + ' | moteur : ' + ENGINE));
+
 
 
 
