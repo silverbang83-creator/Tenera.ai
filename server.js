@@ -78,11 +78,24 @@ function friendlyError(err) {
 }
 
 async function saveVideo(url, headers) {
-  const res = await fetch(url, { headers });
-  if (!res.ok) throw new Error('Téléchargement de la vidéo impossible (' + res.status + ')');
-  const file = crypto.randomBytes(8).toString('hex') + '.mp4';
-  await fsp.writeFile(path.join(VIDEO_DIR, file), Buffer.from(await res.arrayBuffer()));
-  return '/videos/' + file;
+  // Télécharge la vidéo sur le serveur (3 essais, 2 minutes max chacun).
+  // En dernier recours, renvoie le lien direct du moteur pour que la vidéo reste visible.
+  let lastErr = null;
+  for (let i = 1; i <= 3; i++) {
+    try {
+      const res = await fetch(url, { headers, signal: AbortSignal.timeout(120000) });
+      if (!res.ok) throw new Error('code ' + res.status);
+      const file = crypto.randomBytes(8).toString('hex') + '.mp4';
+      await fsp.writeFile(path.join(VIDEO_DIR, file), Buffer.from(await res.arrayBuffer()));
+      return '/videos/' + file;
+    } catch (e) {
+      lastErr = e;
+      console.error('[video] téléchargement, essai ' + i + ' : ' + (e && e.message ? e.message : e));
+    }
+  }
+  console.error('[video] lien direct utilisé : ' + url);
+  if (/^https:\/\//.test(url)) return url;
+  throw new Error('Téléchargement de la vidéo impossible : ' + (lastErr && lastErr.message));
 }
 
 async function trySpace(job, space) {
@@ -362,6 +375,7 @@ process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e 
 process.on('uncaughtException', (e) => console.error('[uncaughtException]', e && e.message ? e.message : e));
 
 server.listen(PORT, () => console.log('TÉNÉRÉ AI VIDEO : port ' + PORT + ' | moteur : ' + ENGINE));
+
 
 
 
