@@ -146,19 +146,53 @@ async function trySpace(job, space) {
   throw new Error("Le moteur s'est arrêté sans résultat.");
 }
 
+// Cherche sur Hugging Face des Spaces de génération vidéo qui tournent réellement en ce moment
+async function discoverSpaces(skip) {
+  const out = [];
+  for (const q of ['text to video wan', 'ltx video', 'text-to-video']) {
+    try {
+      const url = 'https://huggingface.co/api/spaces?search=' + encodeURIComponent(q) +
+        '&sort=likes&direction=-1&limit=40&expand[]=runtime&expand[]=sdk';
+      const res = await fetch(url, { headers: HF_TOKEN ? { Authorization: 'Bearer ' + HF_TOKEN } : {} });
+      if (!res.ok) continue;
+      const list = await res.json();
+      for (const s of list) {
+        const stage = s.runtime && s.runtime.stage;
+        const bad = /i2v-only|img2vid|image-to-video|upscal|audio|lora-train/i.test(s.id);
+        if (stage === 'RUNNING' && (!s.sdk || s.sdk === 'gradio') && !bad && !skip.includes(s.id) && !out.includes(s.id)) out.push(s.id);
+      }
+    } catch (e) { /* ignoré */ }
+  }
+  return out;
+}
+
 async function runHf(job) {
   const errors = [];
-  for (const space of HF_SPACES) {
+  const tried = [];
+  async function attempt(space) {
+    tried.push(space);
     try {
-      return await trySpace(job, space);
+      return { ok: true, url: await trySpace(job, space) };
     } catch (err) {
       const msg = String((err && (err.message || err.detail)) || err);
       console.error('[hf] ' + space + ' : ' + msg);
       if (/quota|exceeded/i.test(msg)) throw err; // inutile d'essayer un autre Space
-      errors.push(space + ' : ' + msg.slice(0, 80));
+      errors.push(space + ' : ' + msg.slice(0, 70));
+      return { ok: false };
     }
   }
-  throw new Error('Aucun moteur disponible pour le moment. Détail : ' + errors.join(' | '));
+  for (const space of HF_SPACES) {
+    const r = await attempt(space);
+    if (r.ok) return r.url;
+  }
+  job.message = 'Recherche d\'un moteur disponible…';
+  const found = (await discoverSpaces(tried)).slice(0, 5);
+  console.log('[hf] Spaces trouvés en fonctionnement : ' + (found.join(', ') || 'aucun'));
+  for (const space of found) {
+    const r = await attempt(space);
+    if (r.ok) return r.url;
+  }
+  throw new Error('Aucun moteur disponible pour le moment. Détail : ' + errors.slice(0, 6).join(' | '));
 }
 
 async function runFal(job) {
@@ -324,5 +358,6 @@ setInterval(async () => {
 }, 30 * 60 * 1000).unref();
 
 server.listen(PORT, () => console.log('TÉNÉRÉ AI VIDEO : port ' + PORT + ' | moteur : ' + ENGINE));
+
 
 
