@@ -92,6 +92,22 @@
   <div class="chips" id="durations" role="group" aria-label="Durée"></div>
   <p class="hint" id="durHint"></p>
 
+  <div id="resBox" hidden>
+    <h2>Résolution</h2>
+    <div class="chips" id="resolutions" role="group" aria-label="Résolution"></div>
+    <p class="hint" id="costHint"></p>
+  </div>
+
+  <div id="imgBox" hidden>
+    <h2>Image de départ (facultatif)</h2>
+    <p class="hint">Ajoute une image : elle devient la première image de la vidéo (image → vidéo). Sans image, la vidéo est créée à partir du texte seul.</p>
+    <input id="imgFile" type="file" accept="image/png,image/jpeg,image/webp">
+    <div class="row" id="imgPrev" hidden style="margin-top:10px;align-items:center;gap:12px">
+      <img id="imgThumb" alt="Image choisie" style="height:90px;border-radius:10px;border:1px solid var(--marron2)">
+      <button class="btn" id="imgDel" type="button">Retirer l'image</button>
+    </div>
+  </div>
+
   <h2>Composer la scène</h2>
   <div class="grid">
     <div><label class="f" for="scene">Décor</label><select id="scene"></select></div>
@@ -127,7 +143,7 @@
   <details>
     <summary>Bon à savoir</summary>
     <p>Les vidéos sont gardées environ 6 heures sur le serveur : télécharge celles que tu veux conserver. L'historique est enregistré dans ce navigateur uniquement.</p>
-    <p>Le moteur gratuit a un quota de calcul par jour. Une génération peut prendre de 1 à 5 minutes.</p>
+    <p>Avec Seedance, une vidéo prend en général 1 à 5 minutes et est facturée sur le compte BytePlus du site. Avec le moteur gratuit, le quota de calcul est limité par jour.</p>
   </details>
 </div>
 
@@ -190,7 +206,7 @@
     ['orbit','Rotation autour','camera slowly orbiting around the character']
   ];
 
-  var state = { style:'anime', duration:5, status:null, history:[], current:null, busy:false };
+  var state = { style:'anime', duration:5, resolution:'720p', image:null, status:null, history:[], current:null, busy:false };
 
   function fill(sel, list){
     list.forEach(function(o){ var e=document.createElement('option'); e.value=o[0]; e.textContent=o[1]; sel.appendChild(e); });
@@ -215,10 +231,38 @@
   }
   function renderDurations(){
     var max = state.status ? state.status.maxDuration : 10;
-    if (state.duration > max) state.duration = max;
-    chips($('durations'), [5,10,15].map(function(d){ return {value:d,label:d+' s',disabled:d>max}; }), state.duration, function(v){ state.duration=v; renderDurations(); });
+    var list = (state.status && state.status.durations) || [5,10,15];
+    if (list.indexOf(state.duration)<0) state.duration = list[0];
+    chips($('durations'), list.map(function(d){ return {value:d,label:d+' s',disabled:d>max}; }), state.duration, function(v){ state.duration=v; renderDurations(); renderRes(); });
     $('durHint').textContent = max < 15 ? 'Le moteur actuel permet jusqu\'à '+max+' secondes par vidéo.' : '';
   }
+  function renderRes(){
+    var rs = (state.status && state.status.resolutions) || [];
+    $('resBox').hidden = !rs.length;
+    if (!rs.length) return;
+    if (rs.indexOf(state.resolution)<0) state.resolution = rs.indexOf('720p')>-1 ? '720p' : rs[0];
+    chips($('resolutions'), rs.map(function(r){ return {value:r,label:r}; }), state.resolution, function(v){ state.resolution=v; renderRes(); });
+    var c = state.status.costEstimate && state.status.costEstimate[state.resolution] && state.status.costEstimate[state.resolution][state.duration];
+    $('costHint').textContent = c ? 'Coût estimé de cette vidéo : environ '+c.toFixed(2)+' $ (facturé seulement si la vidéo réussit).' : '';
+  }
+
+  /* ---- Image de départ ---- */
+  $('imgFile').addEventListener('change', function(){
+    var f=this.files && this.files[0]; if(!f) return;
+    if (!/^image\/(png|jpeg|webp)$/.test(f.type)){ setStatus('ko','Image non valide','Choisis un fichier PNG, JPG ou WebP.'); this.value=''; return; }
+    var img=new Image(), url=URL.createObjectURL(f);
+    img.onload=function(){
+      // réduit l'image (max 1280 px) et la convertit en JPEG pour un envoi léger
+      var sc=Math.min(1,1280/Math.max(img.width,img.height)), c=document.createElement('canvas');
+      c.width=Math.round(img.width*sc); c.height=Math.round(img.height*sc);
+      c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+      state.image=c.toDataURL('image/jpeg',0.88);
+      $('imgThumb').src=state.image; $('imgPrev').hidden=false; URL.revokeObjectURL(url);
+    };
+    img.onerror=function(){ setStatus('ko','Image illisible','Essaie une autre image.'); URL.revokeObjectURL(url); };
+    img.src=url;
+  });
+  $('imgDel').addEventListener('click', function(){ state.image=null; $('imgFile').value=''; $('imgPrev').hidden=true; });
 
   /* ---- Générateur intelligent de prompts ---- */
   function improve(){
@@ -253,14 +297,15 @@
       var b = $('banner');
       if (s.engine==='none'){
         b.className='banner bad';
-        b.textContent='Aucun moteur vidéo n\'est branché sur le serveur. Ajoute HF_TOKEN dans Render (voir le guide), puis recharge cette page.';
+        b.textContent='Aucun moteur vidéo n\'est branché sur le serveur. Ajoute NOVAI_KEY, ARK_API_KEY (Seedance) ou HF_TOKEN dans Render, puis recharge cette page.';
       } else {
         b.className='banner';
         b.innerHTML='Moteur : <b></b> · Vidéos restantes aujourd\'hui : <b></b>';
         var bs=b.querySelectorAll('b'); bs[0].textContent=s.engineLabel; bs[1].textContent=s.remainingToday+' / '+s.dailyLimit;
       }
       $('codeBox').hidden = !s.accessCodeRequired;
-      renderDurations();
+      $('imgBox').hidden = !s.imageToVideo;
+      renderDurations(); renderRes();
     }).catch(function(){
       var b=$('banner'); b.className='banner bad';
       b.textContent='Serveur injoignable. S\'il dort (hébergement gratuit), attends 30 secondes et recharge.';
@@ -322,7 +367,7 @@
     setStatus('run','Envoi au moteur…','');
 
     fetch('/api/generate',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({prompt:prompt,duration:state.duration,code:code})})
+      body:JSON.stringify({prompt:prompt,duration:state.duration,code:code,style:state.style,resolution:state.resolution,image:state.image})})
     .then(function(r){ return r.json().then(function(j){ return {ok:r.ok,j:j}; }); })
     .then(function(res){
       if(!res.ok) throw new Error(res.j.error||'Erreur');
@@ -382,4 +427,5 @@
 </script>
 </body>
 </html>
+
 
