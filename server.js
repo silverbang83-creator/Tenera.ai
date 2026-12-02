@@ -12,7 +12,13 @@
  *   HF_EXTRA     JSON optionnel pour ajouter/remplacer des paramètres du Space
  *   FAL_KEY      Clé fal (optionnelle, moteur de secours)
  *   FAL_MODEL    Modèle fal (défaut : fal-ai/wan/v2.1/1.3b/text-to-video)
- *   ENGINE       "hf" ou "fal" pour forcer un moteur (sinon choisi automatiquement)
+ *   ARK_API_KEY  Clé BytePlus ModelArk : active Seedance 2.5 (payant, moteur principal)
+ *   ARK_MODEL    Modèle Seedance (défaut : dreamina-seedance-2-5-260628 ; économique : dreamina-seedance-2-5-flash-261115)
+ *   ARK_BASE_URL Adresse de l'API (défaut : https://ark.ap-southeast.bytepluses.com/api/v3)
+ *   NOVAI_KEY    Clé gratuite NovAI (aiapi-pro.com) : moteur CogVideoX-Flash, sans carte bancaire
+ *   NOVAI_MODEL  Modèle NovAI (défaut : cogvideox-flash)
+ *   NOVAI_BASE_URL Adresse de l'API (défaut : https://aiapi-pro.com/v1)
+ *   ENGINE       "seedance", "novai", "hf" ou "fal" pour forcer un moteur (sinon choisi automatiquement)
  *   ACCESS_CODE  Code d'accès demandé aux visiteurs (recommandé)
  *   DAILY_LIMIT  Nombre max de vidéos par jour pour tout le site (défaut : 5)
  */
@@ -35,13 +41,34 @@ const HF_WIDTH = parseInt(process.env.HF_WIDTH || '576', 10);
 const HF_API_NAME = process.env.HF_API_NAME || ''; // vide = détecté automatiquement
 const FAL_KEY = process.env.FAL_KEY || '';
 const FAL_MODEL = process.env.FAL_MODEL || 'fal-ai/wan/v2.1/1.3b/text-to-video';
-const ENGINE = (process.env.ENGINE || (HF_TOKEN ? 'hf' : FAL_KEY ? 'fal' : 'none')).toLowerCase();
+const ARK_API_KEY = process.env.ARK_API_KEY || '';
+const ARK_BASE_URL = (process.env.ARK_BASE_URL || 'https://ark.ap-southeast.bytepluses.com/api/v3').replace(/\/+$/, '');
+const ARK_MODEL = process.env.ARK_MODEL || 'dreamina-seedance-2-5-260628';
+const ARK_FLASH = /flash/i.test(ARK_MODEL); // le modèle flash ne gère que 480p et 720p
+const NOVAI_KEY = process.env.NOVAI_KEY || '';
+const NOVAI_BASE_URL = (process.env.NOVAI_BASE_URL || 'https://aiapi-pro.com/v1').replace(/\/+$/, '');
+const NOVAI_MODEL = process.env.NOVAI_MODEL || 'cogvideox-flash';
+const ENGINE = (process.env.ENGINE || (ARK_API_KEY ? 'seedance' : NOVAI_KEY ? 'novai' : HF_TOKEN ? 'hf' : FAL_KEY ? 'fal' : 'none')).toLowerCase();
+const MAX_IMAGE_BYTES = 6 * 1024 * 1024; // photo envoyée pour image -> vidéo
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const VIDEO_DIR = path.join(os.tmpdir(), 'tenere-videos');
 fs.mkdirSync(VIDEO_DIR, { recursive: true });
 
-const MAX_DURATION = ENGINE === 'hf' ? 10 : ENGINE === 'fal' ? 5 : 10;
+const MAX_DURATION = ENGINE === 'seedance' ? 15 : ENGINE === 'novai' ? 5 : ENGINE === 'hf' ? 10 : ENGINE === 'fal' ? 5 : 10;
+const RESOLUTIONS = ENGINE === 'seedance' ? (ARK_FLASH ? ['480p', '720p'] : ['480p', '720p', '1080p']) : [];
+const DURATIONS = ENGINE === 'seedance' ? [4, 5, 8, 10, 15] : [5, 10, 15].filter((d) => d <= MAX_DURATION);
+// Prix indicatifs en dollars pour 1 million de jetons (page officielle BytePlus)
+const ARK_PRICE = { '480p': ARK_FLASH ? 7.0 : 10.7, '720p': ARK_FLASH ? 7.0 : 10.7, '1080p': 11.7 };
+const ARK_DIMS = { '480p': [480, 864], '720p': [720, 1280], '1080p': [1080, 1920] }; // 9:16 (largeur, hauteur)
+function estimateCost(res, sec) {
+  const d = ARK_DIMS[res] || ARK_DIMS['720p'];
+  return (sec * d[0] * d[1] * 24 / 1024) / 1e6 * (ARK_PRICE[res] || 10.7);
+}
+const STYLE_PREFIX = {
+  anime: 'Japanese 2D anime style, hand-drawn cel animation, painterly backgrounds, expressive line art. ',
+  cine: 'Photorealistic cinematic film look, realistic lighting, natural textures, 35mm lens, shallow depth of field. '
+};
 const MAX_QUEUE = 3;
 const NEGATIVE =
   'static image, slideshow, frozen frame, still pose, blurry, low quality, distorted body, extra limbs, text, watermark, visible face';
@@ -62,6 +89,7 @@ function remainingToday() {
 function friendlyError(err) {
   const raw = String((err && (err.message || err.detail)) || err || 'Erreur inconnue');
   if (/^Aucun moteur/.test(raw)) return raw.slice(0, 600);
+  if (/^(Seedance|NovAI)/.test(raw)) return raw.slice(0, 400);
   if (/quota|ZeroGPU|exceeded/i.test(raw)) {
     return "Le quota gratuit de calcul GPU est épuisé pour aujourd'hui (Hugging Face). Réessaie demain, ou utilise un autre compte/jeton.";
   }
@@ -75,6 +103,20 @@ function friendlyError(err) {
     return "Le Space Hugging Face est introuvable, en pause ou en erreur. Change HF_SPACE dans Render ou réessaie plus tard.";
   }
   return raw.slice(0, 300);
+}
+
+function withTimeout(promise, ms, label) {
+  let t;
+  const timer = new Promise((_, rej) => { t = setTimeout(() => rej(new Error(label + ' : délai dépassé')), ms); });
+  return Promise.race([promise, timer]).finally(() => clearTimeout(t));
+}
+
+// Dernier Space qui a fonctionné : on l'essaie en premier la prochaine fois
+let lastGood = '';
+try { lastGood = fs.readFileSync(path.join(os.tmpdir(), 'tenere-lastgood.txt'), 'utf8').trim(); } catch (e) { /* ignoré */ }
+function rememberGood(space) {
+  lastGood = space;
+  try { fs.writeFileSync(path.join(os.tmpdir(), 'tenere-lastgood.txt'), space); } catch (e) { /* ignoré */ }
 }
 
 async function saveVideo(url, headers) {
@@ -101,7 +143,7 @@ async function saveVideo(url, headers) {
 async function trySpace(job, space) {
   const { Client } = await import('@gradio/client');
   job.message = 'Connexion au moteur (' + space + ')…';
-  const app = await Client.connect(space, { token: HF_TOKEN });
+  const app = await withTimeout(Client.connect(space, { token: HF_TOKEN }), 60000, 'Connexion');
 
   let extra = {};
   try { extra = process.env.HF_EXTRA ? JSON.parse(process.env.HF_EXTRA) : {}; } catch (e) { /* ignoré */ }
@@ -138,7 +180,9 @@ async function trySpace(job, space) {
   console.log('[hf] ' + space + ' ' + apiName + ' paramètres : ' + Object.keys(params).join(', '));
 
   const sub = app.submit(apiName, params);
+  const deadline = Date.now() + 15 * 60 * 1000; // 15 minutes maximum par Space
   for await (const msg of sub) {
+    if (Date.now() > deadline) { try { sub.cancel(); } catch (e) { /* ignoré */ } throw new Error('Génération trop longue'); }
     if (msg.type === 'status') {
       if (msg.stage === 'error') throw new Error(msg.message || 'Erreur du moteur');
       if (msg.stage === 'pending') {
@@ -185,7 +229,9 @@ async function runHf(job) {
   async function attempt(space) {
     tried.push(space);
     try {
-      return { ok: true, url: await trySpace(job, space) };
+      const url = await trySpace(job, space);
+      rememberGood(space);
+      return { ok: true, url };
     } catch (err) {
       const msg = String((err && (err.message || err.detail)) || err);
       console.error('[hf] ' + space + ' : ' + msg);
@@ -194,7 +240,8 @@ async function runHf(job) {
       return { ok: false };
     }
   }
-  for (const space of HF_SPACES) {
+  const order = lastGood ? [lastGood].concat(HF_SPACES.filter((x) => x !== lastGood)) : HF_SPACES;
+  for (const space of order) {
     const r = await attempt(space);
     if (r.ok) return r.url;
   }
@@ -226,6 +273,157 @@ async function runFal(job) {
   return saveVideo(url, {});
 }
 
+/* ---------- Seedance 2.5 (BytePlus ModelArk) ---------- */
+
+function arkHeaders() {
+  return { 'Content-Type': 'application/json', Authorization: 'Bearer ' + ARK_API_KEY };
+}
+
+async function arkFetch(method, urlPath, body) {
+  const res = await fetch(ARK_BASE_URL + urlPath, {
+    method, headers: arkHeaders(), body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(60000)
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : {}; } catch (e) { /* réponse non JSON */ }
+  if (!res.ok) {
+    const e = json && (json.error || json);
+    const msg = (e && (e.message || e.code)) || text.slice(0, 200) || ('code ' + res.status);
+    const err = new Error('Seedance (' + res.status + ') : ' + msg);
+    err.status = res.status;
+    throw err;
+  }
+  return json || {};
+}
+
+function arkError(err) {
+  const raw = String((err && err.message) || err);
+  const st = err && err.status;
+  if (st === 401 || /AuthenticationError|api key|apikey/i.test(raw)) return 'Seedance : clé API refusée. Vérifie ARK_API_KEY dans Render.';
+  if (st === 403 || /AccountOverdue|not activated|NotActivated|Forbidden/i.test(raw)) return "Seedance : accès refusé. Le modèle n'est pas activé sur ton compte BytePlus (solde minimum requis) ou ton solde est insuffisant.";
+  if (st === 429 || /RateLimit|Quota/i.test(raw)) return 'Seedance : trop de demandes ou quota atteint. Réessaie dans quelques minutes.';
+  if (/sensitive|moderation|policy|InputTextSensitive|OutputVideoSensitive/i.test(raw)) return 'Seedance a refusé le contenu (modération). Reformule la scène.';
+  return raw.startsWith('Seedance') ? raw.slice(0, 400) : 'Seedance : ' + raw.slice(0, 300);
+}
+
+async function runSeedance(job) {
+  const content = [{ type: 'text', text: (STYLE_PREFIX[job.style] || '') + job.prompt }];
+  if (job.image) content.push({ type: 'image_url', image_url: { url: job.image }, role: 'first_frame' });
+  const body = {
+    model: ARK_MODEL,
+    content,
+    resolution: job.resolution,
+    ratio: job.image ? 'adaptive' : '9:16', // image -> vidéo : le format suit l'image
+    duration: job.duration,
+    generate_audio: false,
+    watermark: false
+  };
+  job.message = job.image ? 'Envoi de ton image à Seedance…' : 'Envoi de la demande à Seedance…';
+  let created;
+  try { created = await arkFetch('POST', '/contents/generations/tasks', body); }
+  catch (e) { throw new Error(arkError(e)); }
+  job.image = null; // libère la mémoire
+  const taskId = created && (created.id || (created.data && created.data.id));
+  if (!taskId) throw new Error("Seedance n'a pas renvoyé d'identifiant de tâche.");
+  console.log('[seedance] tâche ' + taskId + ' créée');
+
+  const started = Date.now();
+  const deadline = started + 20 * 60 * 1000; // 20 minutes maximum
+  let netFails = 0;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 5000));
+    let t;
+    try {
+      t = await arkFetch('GET', '/contents/generations/tasks/' + encodeURIComponent(taskId));
+      netFails = 0;
+    } catch (e) {
+      // erreurs définitives : on arrête ; erreurs réseau/serveur : on réessaie
+      if (e.status && e.status >= 400 && e.status < 500 && e.status !== 429 && e.status !== 408) throw new Error(arkError(e));
+      if (++netFails >= 12) throw new Error('Seedance : impossible de suivre la génération (' + arkError(e) + ')');
+      continue;
+    }
+    const status = String(t.status || '').toLowerCase();
+    if (status === 'queued') job.message = 'En file d\'attente chez Seedance…';
+    else if (status === 'running') job.message = 'Seedance génère ta vidéo…';
+    else if (status === 'succeeded') {
+      const url = (t.content && t.content.video_url) || t.video_url || (t.data && t.data.video_url);
+      if (!url) throw new Error("Seedance : génération terminée mais sans lien vidéo.");
+      job.message = 'Récupération de la vidéo…';
+      return saveVideo(url, {});
+    } else if (status === 'failed' || status === 'cancelled' || status === 'canceled') {
+      const e = t.error || {};
+      throw new Error(arkError(new Error(e.message || e.code || 'génération échouée')).replace(/^Seedance : /, 'Seedance : génération échouée. '));
+    } else if (status === 'expired') {
+      throw new Error('Seedance : la tâche a expiré. Relance la génération.');
+    }
+  }
+  try { await arkFetch('DELETE', '/contents/generations/tasks/' + encodeURIComponent(taskId)); } catch (e) { /* ignoré */ }
+  throw new Error('Seedance : délai dépassé (20 minutes). Réessaie.');
+}
+
+/* ---------- NovAI (CogVideoX-Flash, gratuit sans carte) ---------- */
+
+async function novaiFetch(method, urlPath, body) {
+  const res = await fetch(NOVAI_BASE_URL + urlPath, {
+    method, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + NOVAI_KEY },
+    body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(60000)
+  });
+  const text = await res.text();
+  let json = {};
+  try { json = text ? JSON.parse(text) : {}; } catch (e) { /* non JSON */ }
+  if (!res.ok) {
+    const e = json && (json.error || json);
+    const err = new Error('NovAI (' + res.status + ') : ' + ((e && (e.message || e.detail)) || text.slice(0, 200) || 'erreur'));
+    err.status = res.status;
+    throw err;
+  }
+  return json;
+}
+
+function novaiError(e) {
+  const st = e && e.status, raw = String((e && e.message) || e);
+  if (st === 401 || st === 403) return 'Seedance/NovAI : clé refusée. Vérifie NOVAI_KEY dans Render.'.replace('Seedance/', '');
+  if (st === 429) return 'NovAI : limite gratuite atteinte (environ 10 vidéos par jour). Réessaie plus tard.';
+  return raw.startsWith('NovAI') ? raw.slice(0, 300) : 'NovAI : ' + raw.slice(0, 280);
+}
+
+async function runNovai(job) {
+  job.message = 'Envoi de la demande à NovAI…';
+  let created;
+  try { created = await novaiFetch('POST', '/video/generations', { model: NOVAI_MODEL, prompt: job.prompt.slice(0, 500) }); }
+  catch (e) { throw new Error(novaiError(e)); }
+  const id = created && (created.id || created.task_id || (created.data && created.data.id));
+  if (!id) throw new Error("NovAI : pas d'identifiant de tâche reçu.");
+  console.log('[novai] tâche ' + id);
+  const deadline = Date.now() + 15 * 60 * 1000;
+  let fails = 0;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 5000));
+    let t;
+    try {
+      t = await novaiFetch('GET', '/video/generations/' + encodeURIComponent(id) + '?model=' + encodeURIComponent(NOVAI_MODEL));
+      fails = 0;
+    } catch (e) {
+      if (e.status && e.status >= 400 && e.status < 500 && e.status !== 429) throw new Error(novaiError(e));
+      if (++fails >= 12) throw new Error('NovAI : suivi impossible (' + novaiError(e) + ')');
+      continue;
+    }
+    const st = String(t.status || t.task_status || '').toLowerCase();
+    const url = (t.content && t.content.video_url) || t.video_url || (t.video_result && t.video_result[0] && t.video_result[0].url) || (t.data && t.data.video_url);
+    if (st === 'succeeded' || st === 'success' || st === 'completed') {
+      if (!url) throw new Error('NovAI : terminé mais sans lien vidéo.');
+      job.message = 'Récupération de la vidéo…';
+      return saveVideo(url, {});
+    }
+    if (st === 'failed' || st === 'fail' || st === 'error') {
+      const e = t.error || {};
+      throw new Error('NovAI : génération échouée. ' + String(e.message || t.message || '').slice(0, 200));
+    }
+    job.message = st === 'queued' ? "En file d'attente chez NovAI…" : 'NovAI génère ta vidéo…';
+  }
+  throw new Error('NovAI : délai dépassé (15 minutes). Réessaie.');
+}
+
 async function processQueue() {
   if (running) return;
   const job = queue.shift();
@@ -235,7 +433,7 @@ async function processQueue() {
   job.message = 'Démarrage…';
   job.startedAt = Date.now();
   try {
-    job.videoUrl = ENGINE === 'fal' ? await runFal(job) : await runHf(job);
+    job.videoUrl = ENGINE === 'seedance' ? await runSeedance(job) : ENGINE === 'novai' ? await runNovai(job) : ENGINE === 'fal' ? await runFal(job) : await runHf(job);
     job.status = 'done';
     job.message = 'Vidéo prête.';
   } catch (err) {
@@ -263,10 +461,11 @@ function sendJson(res, code, obj) {
   res.end(body);
 }
 
-function readBody(req) {
+function readBody(req, limit) {
+  limit = limit || 20000;
   return new Promise((resolve, reject) => {
     let data = '';
-    req.on('data', (c) => { data += c; if (data.length > 20000) { reject(new Error('Requête trop grande')); req.destroy(); } });
+    req.on('data', (c) => { data += c; if (data.length > limit) { reject(new Error('Requête trop grande')); req.destroy(); } });
     req.on('end', () => { try { resolve(data ? JSON.parse(data) : {}); } catch (e) { reject(new Error('JSON invalide')); } });
     req.on('error', reject);
   });
@@ -303,7 +502,11 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/status') {
       return sendJson(res, 200, {
         engine: ENGINE,
-        engineLabel: ENGINE === 'hf' ? 'Hugging Face (gratuit)' : ENGINE === 'fal' ? 'fal' : 'aucun',
+        engineLabel: ENGINE === 'seedance' ? 'Seedance 2.5' + (ARK_FLASH ? ' flash' : '') : ENGINE === 'novai' ? 'NovAI CogVideoX-Flash (gratuit)' : ENGINE === 'hf' ? 'Hugging Face (gratuit)' : ENGINE === 'fal' ? 'fal' : 'aucun',
+        durations: DURATIONS,
+        resolutions: RESOLUTIONS,
+        imageToVideo: ENGINE === 'seedance',
+        costEstimate: ENGINE === 'seedance' ? Object.fromEntries(RESOLUTIONS.map((r) => [r, Object.fromEntries(DURATIONS.map((d) => [d, Math.round(estimateCost(r, d) * 100) / 100]))])) : null,
         accessCodeRequired: !!ACCESS_CODE,
         maxDuration: MAX_DURATION,
         remainingToday: remainingToday(),
@@ -313,19 +516,30 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && p === '/api/generate') {
       if (ENGINE === 'none') {
-        return sendJson(res, 503, { error: "Aucun moteur vidéo n'est configuré sur le serveur. Ajoute HF_TOKEN dans Render (voir le guide)." });
+        return sendJson(res, 503, { error: "Aucun moteur vidéo n'est configuré sur le serveur. Ajoute NOVAI_KEY, ARK_API_KEY (Seedance) ou HF_TOKEN dans Render (voir le guide)." });
       }
-      const body = await readBody(req);
+      const body = await readBody(req, 9 * 1024 * 1024);
       if (ACCESS_CODE && body.code !== ACCESS_CODE) return sendJson(res, 401, { error: "Code d'accès incorrect." });
       const prompt = String(body.prompt || '').trim().slice(0, 1500);
       if (prompt.length < 5) return sendJson(res, 400, { error: 'Écris une description un peu plus longue.' });
       let duration = Math.round(Number(body.duration) || 5);
-      duration = Math.min(Math.max(duration, 1), MAX_DURATION);
+      duration = Math.min(Math.max(duration, ENGINE === 'seedance' ? 4 : 1), MAX_DURATION);
+      const style = body.style === 'cine' ? 'cine' : body.style === 'anime' ? 'anime' : '';
+      let resolution = String(body.resolution || '720p');
+      if (ENGINE === 'seedance' && !RESOLUTIONS.includes(resolution)) resolution = '720p';
+      let image = null;
+      if (body.image) {
+        if (ENGINE !== 'seedance') return sendJson(res, 400, { error: "L'image vers vidéo demande le moteur Seedance." });
+        image = String(body.image);
+        const m = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(image);
+        if (!m) return sendJson(res, 400, { error: 'Image non valide (PNG, JPG ou WebP).' });
+        if (Math.floor(m[2].length * 0.75) > MAX_IMAGE_BYTES) return sendJson(res, 400, { error: 'Image trop lourde (6 Mo maximum).' });
+      }
       if (remainingToday() <= 0) return sendJson(res, 429, { error: "Limite du jour atteinte (" + DAILY_LIMIT + " vidéos). Reviens demain." });
       if (queue.length >= MAX_QUEUE) return sendJson(res, 429, { error: 'Trop de demandes en attente. Réessaie dans quelques minutes.' });
 
       usage.count += 1;
-      const job = { id: crypto.randomBytes(6).toString('hex'), prompt, duration, status: 'queued', message: 'En attente…', createdAt: Date.now() };
+      const job = { id: crypto.randomBytes(6).toString('hex'), prompt, duration, style, resolution, image, status: 'queued', message: 'En attente…', createdAt: Date.now() };
       jobs.set(job.id, job);
       queue.push(job);
       processQueue();
@@ -375,6 +589,7 @@ process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e 
 process.on('uncaughtException', (e) => console.error('[uncaughtException]', e && e.message ? e.message : e));
 
 server.listen(PORT, () => console.log('TÉNÉRÉ AI VIDEO : port ' + PORT + ' | moteur : ' + ENGINE));
+
 
 
 
