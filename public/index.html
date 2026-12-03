@@ -126,6 +126,16 @@
 
   <button class="btn main" id="go" type="button">Générer la vidéo</button>
 
+  <div id="storyBox" hidden>
+    <h2>Mode histoire</h2>
+    <p class="hint">Écris ton histoire scène par scène : chaque scène devient un clip de 5 s, puis tout est assemblé en une seule vidéo (jusqu'à 10 scènes = 50 s). Le style, le personnage et la caméra choisis plus haut sont appliqués à chaque scène. Attention : le moteur gratuit permet environ 10 clips par jour.</p>
+    <div id="scenes"></div>
+    <div class="row" style="gap:10px;margin-top:10px">
+      <button class="btn" id="addScene" type="button">+ Ajouter une scène</button>
+    </div>
+    <button class="btn main" id="goStory" type="button" style="margin-top:12px">Générer l'histoire</button>
+  </div>
+
   <div class="status" id="status" role="status" aria-live="polite">
     <div class="t"><span class="dot"></span><span id="stTitle"></span></div>
     <p id="stMsg"></p>
@@ -154,6 +164,7 @@
 
   var STYLES = {
     anime:  { label:'Anime japonais 2D', en:'Japanese 2D anime, hand-drawn cel animation, warm sand-gold palette, soft painterly backgrounds, expressive line art' },
+    tv:     { label:'Anime TV moderne', en:'modern TV anime, clean thin line art, soft cel shading, muted cinematic palette, emotional close-ups, shallow depth of field, soft diffused light, slow subtle camera drift' },
     cartoon:{ label:'Dessin animé 2D', en:'2D cartoon animation, bold outlines, flat vivid colors, smooth fluid motion' },
     cine:   { label:'Cinéma réaliste', en:'photorealistic cinematic film look, 35mm anamorphic lens, shallow depth of field, natural film grain' },
     hist:   { label:'Animation historique', en:'historical animated epic in illustrated storybook style, rich period costumes and architecture, painterly textures' },
@@ -206,7 +217,7 @@
     ['orbit','Rotation autour','camera slowly orbiting around the character']
   ];
 
-  var state = { style:'anime', duration:5, resolution:'720p', image:null, status:null, history:[], current:null, busy:false };
+  var state = { scenes:['',''], style:'anime', duration:5, resolution:'720p', image:null, status:null, history:[], current:null, busy:false };
 
   function fill(sel, list){
     list.forEach(function(o){ var e=document.createElement('option'); e.value=o[0]; e.textContent=o[1]; sel.appendChild(e); });
@@ -245,6 +256,63 @@
     var c = state.status.costEstimate && state.status.costEstimate[state.resolution] && state.status.costEstimate[state.resolution][state.duration];
     $('costHint').textContent = c ? 'Coût estimé de cette vidéo : environ '+c.toFixed(2)+' $ (facturé seulement si la vidéo réussit).' : '';
   }
+
+  /* ---- Mode histoire ---- */
+  function renderScenes(){
+    var box=$('scenes'), max=(state.status&&state.status.maxScenes)||10;
+    box.innerHTML='';
+    state.scenes.forEach(function(t,i){
+      var w=document.createElement('div'); w.style.marginTop='10px';
+      var l=document.createElement('label'); l.className='f'; l.textContent='Scène '+(i+1);
+      var ta=document.createElement('textarea'); ta.style.minHeight='70px'; ta.value=t;
+      ta.placeholder='Ex. : Le voyageur lève la tête et regarde la cité au loin';
+      ta.addEventListener('input', function(){ state.scenes[i]=ta.value; updateStoryBtn(); });
+      w.appendChild(l); w.appendChild(ta);
+      if (state.scenes.length>2){
+        var d=document.createElement('button'); d.type='button'; d.className='btn'; d.textContent='Retirer la scène '+(i+1); d.style.marginTop='6px';
+        d.addEventListener('click', function(){ state.scenes.splice(i,1); renderScenes(); });
+        w.appendChild(d);
+      }
+      box.appendChild(w);
+    });
+    $('addScene').disabled = state.scenes.length>=max;
+    updateStoryBtn();
+  }
+  function filledScenes(){ return state.scenes.map(function(x){return x.trim();}).filter(function(x){return x.length>=5;}); }
+  function updateStoryBtn(){
+    var n=filledScenes().length;
+    $('goStory').textContent = n>=2 ? 'Générer l\'histoire ('+n+' scènes ≈ '+(n*5)+' s)' : 'Générer l\'histoire';
+  }
+  $('addScene').addEventListener('click', function(){ if(state.scenes.length<10){ state.scenes.push(''); renderScenes(); } });
+  function scenePrompt(text){
+    var st=STYLES[state.style];
+    var p=[st.en.split(',').slice(0,3).join(',')+'.'];
+    if ($('hide').checked) p.push('The man wears a traditional turban wrapped on his head.');
+    var who=pick(CHARS,$('char').value); if(who) p.push(who+'.');
+    p.push(text.replace(/[.\s]+$/,'')+'.');
+    p.push((pick(CAMS,$('cam').value)||'slow cinematic camera')+', warm golden light.');
+    return p.join(' ').slice(0,495);
+  }
+  $('goStory').addEventListener('click', function(){
+    if (state.busy) return;
+    var list=filledScenes();
+    if (list.length<2){ setStatus('ko','Scènes manquantes','Écris au moins 2 scènes.'); return; }
+    var code=$('code').value;
+    try{ if(code) sessionStorage.setItem('tenere_code',code); }catch(e){}
+    state.busy=true; $('go').disabled=true; $('goStory').disabled=true; $('go').textContent='Génération en cours…';
+    $('actions').hidden=true; $('player').textContent='Génération en cours…';
+    setStatus('run','Envoi de l\'histoire…','');
+    fetch('/api/generate',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({scenes:list.map(scenePrompt),code:code,style:state.style})})
+    .then(function(r){ return r.json().then(function(j){ return {ok:r.ok,j:j}; }); })
+    .then(function(res){
+      if(!res.ok) throw new Error(res.j.error||'Erreur');
+      var meta={id:res.j.id,prompt:list.join(' / '),title:'Histoire : '+list[0],style:STYLES[state.style].label,duration:list.length*5};
+      try{ localStorage.setItem('tenere_job', JSON.stringify(meta)); }catch(e){}
+      poll(meta);
+    })
+    .catch(function(e){ setStatus('ko','Génération échouée',e.message); $('player').textContent='Aucune vidéo'; finish(); });
+  });
 
   /* ---- Image de départ ---- */
   $('imgFile').addEventListener('change', function(){
@@ -317,6 +385,7 @@
       }
       $('codeBox').hidden = !s.accessCodeRequired;
       $('imgBox').hidden = !s.imageToVideo;
+      $('storyBox').hidden = !(s.maxScenes>0); renderScenes();
       renderDurations(); renderRes();
     }).catch(function(){
       var b=$('banner'); b.className='banner bad';
@@ -365,7 +434,7 @@
   function addHist(entry){ state.history.unshift(entry); saveHist(); renderHist(); }
 
   /* ---- Génération ---- */
-  function finish(){ state.busy=false; $('go').disabled=false; $('go').textContent='Générer la vidéo'; loadStatus(); }
+  function finish(){ state.busy=false; $('goStory').disabled=false; $('go').disabled=false; $('go').textContent='Générer la vidéo'; loadStatus(); }
 
   $('go').addEventListener('click', function(){
     if (state.busy) return;
@@ -408,7 +477,7 @@
         else if (j.status==='running'){ setStatus('run','Génération en cours… '+j.elapsed+' s',(j.message||'')+' Tu peux garder cette page ouverte.'); }
         else if (j.status==='done'){
           clearInterval(timer); clearJob(); entry.status='done'; entry.videoUrl=j.videoUrl;
-          setStatus('ok','Vidéo prête','Tu peux la regarder et la télécharger.'); showVideo(j.videoUrl); addHist(entry); finish();
+          setStatus('ok','Vidéo prête',j.message&&/partielle/.test(j.message)?j.message:'Tu peux la regarder et la télécharger.'); showVideo(j.videoUrl); addHist(entry); finish();
         } else if (j.status==='error'){
           clearInterval(timer); clearJob(); entry.status='error'; entry.error=j.error;
           setStatus('ko','Génération échouée',j.error); $('player').textContent='Aucune vidéo'; addHist(entry); finish();
@@ -439,5 +508,6 @@
 </script>
 </body>
 </html>
+
 
 
