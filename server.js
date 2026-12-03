@@ -56,9 +56,11 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const VIDEO_DIR = path.join(os.tmpdir(), 'tenere-videos');
 fs.mkdirSync(VIDEO_DIR, { recursive: true });
 
-const MAX_DURATION = ENGINE === 'seedance' ? 15 : ENGINE === 'novai' ? 5 : ENGINE === 'hf' ? 10 : ENGINE === 'fal' ? 5 : 10;
+const MAX_DURATION = ENGINE === 'seedance' ? 15 : ENGINE === 'novai' ? 15 : ENGINE === 'hf' ? 10 : ENGINE === 'fal' ? 5 : 10;
 const RESOLUTIONS = ENGINE === 'seedance' ? (ARK_FLASH ? ['480p', '720p'] : ['480p', '720p', '1080p']) : [];
 const DURATIONS = ENGINE === 'seedance' ? [4, 5, 8, 10, 15] : [5, 10, 15].filter((d) => d <= MAX_DURATION);
+const MAX_SCENES = 10;
+const NOVAI_CLIP = 5; // NovAI fait des clips de 5 s : pour 10 ou 15 s, on en enchaîne plusieurs
 // Prix indicatifs en dollars pour 1 million de jetons (page officielle BytePlus)
 const ARK_PRICE = { '480p': ARK_FLASH ? 7.0 : 10.7, '720p': ARK_FLASH ? 7.0 : 10.7, '1080p': 11.7 };
 const ARK_DIMS = { '480p': [480, 864], '720p': [720, 1280], '1080p': [1080, 1920] }; // 9:16 (largeur, hauteur)
@@ -102,6 +104,26 @@ function toVertical(videoUrl) {
     execFile(FFMPEG, args, { timeout: 120000 }, (err) => {
       if (err) { console.error('[ffmpeg] recadrage impossible : ' + err.message.split('\n')[0]); return resolve(videoUrl); }
       fs.unlink(src, () => {});
+      resolve('/videos/' + outName);
+    });
+  });
+}
+
+// Assemble plusieurs clips (déjà téléchargés dans /videos/) en une seule vidéo verticale 9:16
+function concatVertical(urls) {
+  return new Promise((resolve, reject) => {
+    const files = urls.map((u) => path.join(VIDEO_DIR, path.basename(u)));
+    const outName = crypto.randomBytes(8).toString('hex') + '.mp4';
+    const out = path.join(VIDEO_DIR, outName);
+    const args = ['-y'];
+    files.forEach((f) => args.push('-i', f));
+    const parts = files.map((_, i) => '[' + i + ":v]crop='min(iw,ih*9/16)':ih,scale=576:1024,setsar=1,fps=24[v" + i + ']').join(';');
+    const ins = files.map((_, i) => '[v' + i + ']').join('');
+    args.push('-filter_complex', parts + ';' + ins + 'concat=n=' + files.length + ':v=1:a=0[v]',
+      '-map', '[v]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out);
+    execFile(FFMPEG, args, { timeout: 240000 }, (err) => {
+      if (err) return reject(new Error("Assemblage des clips impossible : " + err.message.split('\n')[0]));
+      files.forEach((f) => fs.unlink(f, () => {}));
       resolve('/videos/' + outName);
     });
   });
@@ -458,10 +480,52 @@ async function processQueue() {
   job.message = 'Démarrage…';
   job.startedAt = Date.now();
   try {
-    job.videoUrl = ENGINE === 'seedance' ? await runSeedance(job) : ENGINE === 'novai' ? await runNovai(job) : ENGINE === 'fal' ? await runFal(job) : await runHf(job);
-    if (ENGINE !== 'seedance') { job.message = 'Recadrage en 9:16…'; job.videoUrl = await toVertical(job.videoUrl); }
+    if (ENGINE === 'novai' && job.scenes) {
+      const n = job.scenes.length;
+      const clips = [];
+      let failMsg = '';
+      for (let i = 0; i < n; i++) {
+        job.label = 'Scène ' + (i + 1) + '/' + n + ' : ';
+        job.prompt = job.scenes[i];
+        let ok = false;
+        for (let attempt = 1; attempt <= 2 && !ok; attempt++) {
+          try { clips.push(await runNovai(job)); ok = true; }
+          catch (e) {
+            failMsg = String((e && e.message) || e);
+            console.error('[story] scène ' + (i + 1) + ' essai ' + attempt + ' : ' + failMsg);
+            if (/limite gratuite|clé refusée/i.test(failMsg)) attempt = 99; // inutile de réessayer
+          }
+        }
+        if (!ok) break;
+      }
+      job.label = '';
+      if (!clips.length) throw new Error(failMsg || 'Aucune scène générée.');
+      if (clips.some((c) => !c.startsWith('/videos/'))) job.videoUrl = clips[0];
+      else if (clips.length === 1) job.videoUrl = await toVertical(clips[0]);
+      else {
+        job.message = 'Assemblage des ' + clips.length + ' scènes…';
+        try { job.videoUrl = await concatVertical(clips); }
+        catch (e) { console.error('[concat]', e.message); job.videoUrl = clips[0]; }
+      }
+      if (clips.length < n) job.note = clips.length + ' scène(s) sur ' + n + ' terminée(s). La suite a échoué : ' + failMsg.slice(0, 150);
+    } else if (ENGINE === 'novai' && job.duration > NOVAI_CLIP) {
+      const n = Math.ceil(job.duration / NOVAI_CLIP);
+      const clips = [];
+      for (let i = 1; i <= n; i++) {
+        job.label = 'Clip ' + i + '/' + n + ' : ';
+        clips.push(await runNovai(job));
+      }
+      job.label = '';
+      if (clips.some((c) => !c.startsWith('/videos/'))) job.videoUrl = clips[0];
+      else {
+        job.message = 'Assemblage des ' + n + ' clips…';
+        try { job.videoUrl = await concatVertical(clips); }
+        catch (e) { console.error('[concat]', e.message); job.videoUrl = clips[0]; }
+      }
+    } else job.videoUrl = ENGINE === 'seedance' ? await runSeedance(job) : ENGINE === 'novai' ? await runNovai(job) : ENGINE === 'fal' ? await runFal(job) : await runHf(job);
+    if (ENGINE !== 'seedance' && !(ENGINE === 'novai' && (job.scenes || job.duration > NOVAI_CLIP))) { job.message = 'Recadrage en 9:16…'; job.videoUrl = await toVertical(job.videoUrl); }
     job.status = 'done';
-    job.message = 'Vidéo prête.';
+    job.message = job.note ? 'Vidéo partielle prête. ' + job.note : 'Vidéo prête.';
   } catch (err) {
     job.status = 'error';
     job.error = friendlyError(err);
@@ -532,6 +596,7 @@ const server = http.createServer(async (req, res) => {
         durations: DURATIONS,
         resolutions: RESOLUTIONS,
         imageToVideo: ENGINE === 'seedance',
+        maxScenes: ENGINE === 'novai' ? MAX_SCENES : 0,
         costEstimate: ENGINE === 'seedance' ? Object.fromEntries(RESOLUTIONS.map((r) => [r, Object.fromEntries(DURATIONS.map((d) => [d, Math.round(estimateCost(r, d) * 100) / 100]))])) : null,
         accessCodeRequired: !!ACCESS_CODE,
         maxDuration: MAX_DURATION,
@@ -546,10 +611,18 @@ const server = http.createServer(async (req, res) => {
       }
       const body = await readBody(req, 9 * 1024 * 1024);
       if (ACCESS_CODE && body.code !== ACCESS_CODE) return sendJson(res, 401, { error: "Code d'accès incorrect." });
+      let scenes = null;
+      if (Array.isArray(body.scenes)) {
+        if (ENGINE !== 'novai') return sendJson(res, 400, { error: 'Le mode histoire est disponible avec le moteur NovAI.' });
+        scenes = body.scenes.map((x) => String(x || '').trim().slice(0, 500)).filter((x) => x.length >= 5).slice(0, MAX_SCENES);
+        if (scenes.length < 2) return sendJson(res, 400, { error: 'Écris au moins 2 scènes (5 lettres minimum chacune).' });
+        body.prompt = scenes[0];
+        body.duration = scenes.length * NOVAI_CLIP;
+      }
       const prompt = String(body.prompt || '').trim().slice(0, 1500);
       if (prompt.length < 5) return sendJson(res, 400, { error: 'Écris une description un peu plus longue.' });
       let duration = Math.round(Number(body.duration) || 5);
-      duration = Math.min(Math.max(duration, ENGINE === 'seedance' ? 4 : 1), MAX_DURATION);
+      duration = scenes ? scenes.length * NOVAI_CLIP : Math.min(Math.max(duration, ENGINE === 'seedance' ? 4 : 1), MAX_DURATION);
       const style = body.style === 'cine' ? 'cine' : body.style === 'anime' ? 'anime' : '';
       let resolution = String(body.resolution || '720p');
       if (ENGINE === 'seedance' && !RESOLUTIONS.includes(resolution)) resolution = '720p';
@@ -565,7 +638,7 @@ const server = http.createServer(async (req, res) => {
       if (queue.length >= MAX_QUEUE) return sendJson(res, 429, { error: 'Trop de demandes en attente. Réessaie dans quelques minutes.' });
 
       usage.count += 1;
-      const job = { id: crypto.randomBytes(6).toString('hex'), prompt, duration, style, resolution, image, status: 'queued', message: 'En attente…', createdAt: Date.now() };
+      const job = { id: crypto.randomBytes(6).toString('hex'), prompt, scenes, duration, style, resolution, image, status: 'queued', message: 'En attente…', createdAt: Date.now() };
       jobs.set(job.id, job);
       queue.push(job);
       processQueue();
@@ -576,7 +649,7 @@ const server = http.createServer(async (req, res) => {
       const job = jobs.get(p.slice('/api/jobs/'.length));
       if (!job) return sendJson(res, 404, { error: 'Tâche introuvable (le serveur a peut-être redémarré).' });
       return sendJson(res, 200, {
-        id: job.id, status: job.status, message: job.message, error: job.error || null,
+        id: job.id, status: job.status, message: (job.label || '') + (job.message || ''), error: job.error || null,
         videoUrl: job.videoUrl || null, position: queue.indexOf(job) + 1,
         elapsed: Math.round((Date.now() - (job.startedAt || job.createdAt)) / 1000)
       });
@@ -615,6 +688,7 @@ process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e 
 process.on('uncaughtException', (e) => console.error('[uncaughtException]', e && e.message ? e.message : e));
 
 server.listen(PORT, () => console.log('TÉNÉRÉ AI VIDEO : port ' + PORT + ' | moteur : ' + ENGINE));
+
 
 
 
