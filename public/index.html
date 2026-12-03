@@ -116,13 +116,13 @@
     <div><label class="f" for="env">Environnement</label><select id="env"></select></div>
     <div><label class="f" for="cam">Caméra</label><select id="cam"></select></div>
   </div>
-  <label class="check"><input type="checkbox" id="hide" checked> <span>Visage toujours caché (voile, turban, de dos ou dans l'ombre)</span></label>
+  <label class="check"><input type="checkbox" id="hide" checked> <span>Turban sur la tête du personnage (vu de face)</span></label>
 
   <button class="btn" id="improve" type="button" style="margin-top:20px">✨ Améliorer mon prompt</button>
 
   <label class="f" for="final" style="margin-top:16px">Prompt envoyé au moteur (modifiable)</label>
   <textarea id="final" placeholder="Clique sur « Améliorer mon prompt » ou écris directement ici."></textarea>
-  <p class="hint">Les moteurs vidéo comprennent mieux l'anglais : le prompt amélioré est donc écrit en anglais. Tu peux le modifier.</p>
+  <p class="hint">Les moteurs vidéo comprennent mieux l'anglais : le prompt amélioré est donc écrit en anglais. Tu peux le modifier. Avec le moteur gratuit NovAI, il est volontairement court (500 caractères maximum).</p>
 
   <button class="btn main" id="go" type="button">Générer la vidéo</button>
 
@@ -265,7 +265,19 @@
   $('imgDel').addEventListener('click', function(){ state.image=null; $('imgFile').value=''; $('imgPrev').hidden=true; });
 
   /* ---- Générateur intelligent de prompts ---- */
+  function improveShort(){
+    var user = $('prompt').value.trim(), st = STYLES[state.style];
+    var core = [pick(CHARS,$('char').value), pick(MOVES,$('move').value), pick(SCENES,$('scene').value)].filter(Boolean).join(', ');
+    var p = [];
+    if ($('hide').checked) p.push('Facing the camera, the man wears a traditional turban wrapped on his head.');
+    p.push(st.en.split(',').slice(0,3).join(',') + '.');
+    if (core) p.push(core + '.');
+    if (user) p.push(user.replace(/[.\s]+$/,'') + '.');
+    p.push('Continuous natural movement, ' + (pick(CAMS,$('cam').value) || 'slow cinematic camera') + ', warm golden light.');
+    $('final').value = p.join(' ').slice(0,495);
+  }
   function improve(){
+    if (state.status && state.status.engine==='novai') return improveShort();
     var user = $('prompt').value.trim();
     var st = STYLES[state.style];
     var parts = [];
@@ -284,7 +296,7 @@
     var cam = pick(CAMS,$('cam').value);
     parts.push('Camera: ' + (cam || 'dynamic cinematic movement, smooth tracking and slow push-in') + '.');
     parts.push('Lighting: warm golden-hour light, long soft shadows, gentle atmospheric haze. Mood: contemplative, epic and reverent.');
-    if ($('hide').checked) parts.push('The character\'s face is always covered by a veil or turban, shown from behind or in shadow; no visible face.');
+    if ($('hide').checked) parts.push('The character always wears a traditional turban wrapped on his head, shown from the front.');
     parts.push('Vertical 9:16 composition, one continuous shot, consistent character design and costume, fluid animation in every frame, no still image, no slideshow, no text.');
     $('final').value = parts.join(' ');
   }
