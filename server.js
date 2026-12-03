@@ -28,6 +28,7 @@ const fsp = fs.promises;
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const { execFile } = require('child_process');
 
 const PORT = process.env.PORT || 3000;
 const ACCESS_CODE = process.env.ACCESS_CODE || '';
@@ -82,6 +83,28 @@ function today() { return new Date().toISOString().slice(0, 10); }
 function remainingToday() {
   if (usage.day !== today()) usage = { day: today(), count: 0 };
   return Math.max(0, DAILY_LIMIT - usage.count);
+}
+
+/* ---------- Recadrage vertical 9:16 ---------- */
+let FFMPEG = 'ffmpeg';
+try { FFMPEG = require('ffmpeg-static') || 'ffmpeg'; } catch (e) { /* on essaiera ffmpeg du système */ }
+
+// Les moteurs gratuits renvoient souvent du 16:9 : on recadre au centre en 9:16. Si ffmpeg manque, on garde la vidéo d'origine.
+function toVertical(videoUrl) {
+  return new Promise((resolve) => {
+    if (!videoUrl || !videoUrl.startsWith('/videos/')) return resolve(videoUrl);
+    const src = path.join(VIDEO_DIR, path.basename(videoUrl));
+    const outName = crypto.randomBytes(8).toString('hex') + '.mp4';
+    const out = path.join(VIDEO_DIR, outName);
+    const args = ['-y', '-i', src, '-map', '0:v', '-map', '0:a?',
+      '-vf', "crop='min(iw,ih*9/16)':ih,scale=-2:1024", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23',
+      '-pix_fmt', 'yuv420p', '-c:a', 'copy', '-movflags', '+faststart', out];
+    execFile(FFMPEG, args, { timeout: 120000 }, (err) => {
+      if (err) { console.error('[ffmpeg] recadrage impossible : ' + err.message.split('\n')[0]); return resolve(videoUrl); }
+      fs.unlink(src, () => {});
+      resolve('/videos/' + outName);
+    });
+  });
 }
 
 /* ---------- Moteurs ---------- */
@@ -373,7 +396,9 @@ async function novaiFetch(method, urlPath, body) {
   try { json = text ? JSON.parse(text) : {}; } catch (e) { /* non JSON */ }
   if (!res.ok) {
     const e = json && (json.error || json);
-    const err = new Error('NovAI (' + res.status + ') : ' + ((e && (e.message || e.detail)) || text.slice(0, 200) || 'erreur'));
+    const isHtml = /^\s*</.test(text);
+    const detail = isHtml ? "le serveur NovAI ne répond pas (il est en panne ou surchargé). Réessaie dans quelques minutes." : ((e && (e.message || e.detail)) || text.slice(0, 200) || 'erreur');
+    const err = new Error('NovAI (' + res.status + ') : ' + detail);
     err.status = res.status;
     throw err;
   }
@@ -434,6 +459,7 @@ async function processQueue() {
   job.startedAt = Date.now();
   try {
     job.videoUrl = ENGINE === 'seedance' ? await runSeedance(job) : ENGINE === 'novai' ? await runNovai(job) : ENGINE === 'fal' ? await runFal(job) : await runHf(job);
+    if (ENGINE !== 'seedance') { job.message = 'Recadrage en 9:16…'; job.videoUrl = await toVertical(job.videoUrl); }
     job.status = 'done';
     job.message = 'Vidéo prête.';
   } catch (err) {
@@ -589,6 +615,7 @@ process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e 
 process.on('uncaughtException', (e) => console.error('[uncaughtException]', e && e.message ? e.message : e));
 
 server.listen(PORT, () => console.log('TÉNÉRÉ AI VIDEO : port ' + PORT + ' | moteur : ' + ENGINE));
+
 
 
 
