@@ -1,796 +1,545 @@
-
-'use strict';
-/**
- * TÉNÉRÉ AI VIDEO : serveur
- * - Sert le site (dossier public/)
- * - Garde les clés secrètes côté serveur (jamais dans le navigateur)
- * - Lance la génération vidéo chez un moteur : Hugging Face (gratuit) ou fal (payant après crédits)
- *
- * Variables d'environnement (à régler dans Render > Environment) :
- *   HF_TOKEN     Jeton gratuit Hugging Face (lecture). Active le moteur gratuit.
- *   HF_SPACE     Space(s) Gradio à utiliser, séparés par des virgules (essayés dans l'ordre)
- *   HF_API_NAME  Nom du point d'entrée du Space (défaut : /generate_video)
- *   HF_EXTRA     JSON optionnel pour ajouter/remplacer des paramètres du Space
- *   FAL_KEY      Clé fal (optionnelle, moteur de secours)
- *   FAL_MODEL    Modèle fal (défaut : fal-ai/wan/v2.1/1.3b/text-to-video)
- *   ARK_API_KEY  Clé BytePlus ModelArk : active Seedance 2.5 (payant, moteur principal)
- *   ARK_MODEL    Modèle Seedance (défaut : dreamina-seedance-2-5-260628 ; économique : dreamina-seedance-2-5-flash-261115)
- *   ARK_BASE_URL Adresse de l'API (défaut : https://ark.ap-southeast.bytepluses.com/api/v3)
- *   NOVAI_KEY    Clé gratuite NovAI (aiapi-pro.com) : moteur CogVideoX-Flash, sans carte bancaire
- *   NOVAI_MODEL  Modèle NovAI (défaut : cogvideox-flash)
- *   NOVAI_BASE_URL Adresse de l'API (défaut : https://aiapi-pro.com/v1)
- *   NOVAI_GAP    Pause en secondes entre deux scènes NovAI (défaut : 8), pour ne pas être bloqué
- *   ENGINE       "seedance", "novai", "hf" ou "fal" pour forcer un moteur (sinon choisi automatiquement)
- *   ACCESS_CODE  Code d'accès demandé aux visiteurs (recommandé)
- *   DAILY_LIMIT  Nombre max de générations par jour pour tout le site (défaut : 50)
- *   MAX_SCENES   Nombre max de scènes dans une histoire (défaut : 24, soit 2 minutes)
- */
-const http = require('http');
-const fs = require('fs');
-const fsp = fs.promises;
-const path = require('path');
-const os = require('os');
-const crypto = require('crypto');
-const { execFile } = require('child_process');
-
-const PORT = process.env.PORT || 3000;
-const ACCESS_CODE = process.env.ACCESS_CODE || '';
-const DAILY_LIMIT = parseInt(process.env.DAILY_LIMIT || '50', 10);
-const HF_TOKEN = process.env.HF_TOKEN || '';
-// Liste de Spaces essayés dans l'ordre (séparés par des virgules). Le premier qui répond est utilisé.
-const HF_SPACES = (process.env.HF_SPACE || 'Wan-AI/Wan-2.2-5B,rahul7star/Wan-2.2-5B,luca115/wan2-2-5b-fast-t2v-i2v-t2i,alexl1973/Wan-2.2-5B')
-  .split(',').map((x) => x.trim()).filter(Boolean);
-const HF_HEIGHT = parseInt(process.env.HF_HEIGHT || '1024', 10);
-const HF_WIDTH = parseInt(process.env.HF_WIDTH || '576', 10);
-const HF_API_NAME = process.env.HF_API_NAME || ''; // vide = détecté automatiquement
-const FAL_KEY = process.env.FAL_KEY || '';
-const FAL_MODEL = process.env.FAL_MODEL || 'fal-ai/wan/v2.1/1.3b/text-to-video';
-const ARK_API_KEY = process.env.ARK_API_KEY || '';
-const ARK_BASE_URL = (process.env.ARK_BASE_URL || 'https://ark.ap-southeast.bytepluses.com/api/v3').replace(/\/+$/, '');
-const ARK_MODEL = process.env.ARK_MODEL || 'dreamina-seedance-2-5-260628';
-const ARK_FLASH = /flash/i.test(ARK_MODEL); // le modèle flash ne gère que 480p et 720p
-const NOVAI_KEY = process.env.NOVAI_KEY || '';
-const NOVAI_BASE_URL = (process.env.NOVAI_BASE_URL || 'https://aiapi-pro.com/v1').replace(/\/+$/, '');
-const NOVAI_MODEL = process.env.NOVAI_MODEL || 'cogvideox-flash';
-const NOVAI_GAP = Math.max(0, parseInt(process.env.NOVAI_GAP || '8', 10)) * 1000;
-const NOVAI_WAITS = [20, 60, 120]; // attentes (secondes) quand NovAI répond « trop de demandes »
-const ENGINE = (process.env.ENGINE || (ARK_API_KEY ? 'seedance' : NOVAI_KEY ? 'novai' : HF_TOKEN ? 'hf' : FAL_KEY ? 'fal' : 'none')).toLowerCase();
-const MAX_IMAGE_BYTES = 6 * 1024 * 1024; // photo envoyée pour image -> vidéo
-
-const PUBLIC_DIR = path.join(__dirname, 'public');
-const VIDEO_DIR = path.join(os.tmpdir(), 'tenere-videos');
-fs.mkdirSync(VIDEO_DIR, { recursive: true });
-
-const MAX_DURATION = ENGINE === 'seedance' ? 15 : ENGINE === 'novai' ? 15 : ENGINE === 'hf' ? 10 : ENGINE === 'fal' ? 5 : 10;
-const RESOLUTIONS = ENGINE === 'seedance' ? (ARK_FLASH ? ['480p', '720p'] : ['480p', '720p', '1080p']) : [];
-const DURATIONS = ENGINE === 'seedance' ? [4, 5, 8, 10, 15] : [5, 10, 15].filter((d) => d <= MAX_DURATION);
-const MAX_SCENES = Math.max(2, parseInt(process.env.MAX_SCENES || '24', 10)); // 24 scènes x 5 s = 2 minutes
-const NOVAI_CLIP = 5; // NovAI fait des clips de 5 s : pour 10 ou 15 s, on en enchaîne plusieurs
-// Prix indicatifs en dollars pour 1 million de jetons (page officielle BytePlus)
-const ARK_PRICE = { '480p': ARK_FLASH ? 7.0 : 10.7, '720p': ARK_FLASH ? 7.0 : 10.7, '1080p': 11.7 };
-const ARK_DIMS = { '480p': [480, 864], '720p': [720, 1280], '1080p': [1080, 1920] }; // 9:16 (largeur, hauteur)
-function estimateCost(res, sec) {
-  const d = ARK_DIMS[res] || ARK_DIMS['720p'];
-  return (sec * d[0] * d[1] * 24 / 1024) / 1e6 * (ARK_PRICE[res] || 10.7);
-}
-const STYLE_PREFIX = {
-  anime: 'Japanese 2D anime style, hand-drawn cel animation, painterly backgrounds, expressive line art. ',
-  cine: 'Photorealistic cinematic film look, realistic lighting, natural textures, 35mm lens, shallow depth of field. '
-};
-const MAX_QUEUE = 3;
-const NEGATIVE =
-  'static image, slideshow, frozen frame, still pose, blurry, low quality, distorted body, extra limbs, text, watermark, visible face';
-
-const jobs = new Map();
-const queue = [];
-let running = false;
-let usage = { day: today(), count: 0 };
-
-function today() { return new Date().toISOString().slice(0, 10); }
-function remainingToday() {
-  if (usage.day !== today()) usage = { day: today(), count: 0 };
-  return Math.max(0, DAILY_LIMIT - usage.count);
-}
-function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
-
-/* ---------- Mémoire des scènes déjà réussies ---------- */
-// Si une histoire échoue en route, les scènes déjà faites sont gardées.
-// En relançant la même histoire, seules les scènes manquantes sont générées (tant que le serveur ne s'est pas endormi).
-const clipCache = new Map();
-function clipKey(prompt) { return crypto.createHash('sha1').update(NOVAI_MODEL + '|' + prompt).digest('hex'); }
-function cachedClip(prompt) {
-  const k = clipKey(prompt);
-  const u = clipCache.get(k);
-  if (u && fs.existsSync(path.join(VIDEO_DIR, path.basename(u)))) return u;
-  clipCache.delete(k);
-  return null;
-}
-
-/* ---------- Recadrage vertical 9:16 ---------- */
-let FFMPEG = 'ffmpeg';
-try { FFMPEG = require('ffmpeg-static') || 'ffmpeg'; } catch (e) { /* on essaiera ffmpeg du système */ }
-
-// Les moteurs gratuits renvoient souvent du 16:9 : on recadre au centre en 9:16. Si ffmpeg manque, on garde la vidéo d'origine.
-function toVertical(videoUrl) {
-  return new Promise((resolve) => {
-    if (!videoUrl || !videoUrl.startsWith('/videos/')) return resolve(videoUrl);
-    const src = path.join(VIDEO_DIR, path.basename(videoUrl));
-    const outName = crypto.randomBytes(8).toString('hex') + '.mp4';
-    const out = path.join(VIDEO_DIR, outName);
-    const args = ['-y', '-i', src, '-map', '0:v', '-map', '0:a?',
-      '-vf', "crop='min(iw,ih*9/16)':ih,scale=-2:1024", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23',
-      '-pix_fmt', 'yuv420p', '-c:a', 'copy', '-movflags', '+faststart', out];
-    execFile(FFMPEG, args, { timeout: 120000 }, (err) => {
-      if (err) { console.error('[ffmpeg] recadrage impossible : ' + err.message.split('\n')[0]); return resolve(videoUrl); }
-      fs.unlink(src, () => {});
-      resolve('/videos/' + outName);
-    });
-  });
-}
-
-// Met chaque clip au même format (576x1024, 24 i/s, sans son) dès qu'il arrive :
-// l'assemblage final devient alors rapide et léger, même avec 24 scènes.
-function normalizeClip(videoUrl) {
-  return new Promise((resolve) => {
-    if (!videoUrl || !videoUrl.startsWith('/videos/')) return resolve(videoUrl);
-    const src = path.join(VIDEO_DIR, path.basename(videoUrl));
-    const outName = crypto.randomBytes(8).toString('hex') + '.mp4';
-    const out = path.join(VIDEO_DIR, outName);
-    const args = ['-y', '-i', src, '-an',
-      '-vf', "crop='min(iw,ih*9/16)':ih,scale=576:1024,setsar=1,fps=24",
-      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out];
-    execFile(FFMPEG, args, { timeout: 120000 }, (err) => {
-      if (err) { console.error('[ffmpeg] mise au format impossible : ' + err.message.split('\n')[0]); return resolve(videoUrl); }
-      fs.unlink(src, () => {});
-      resolve('/videos/' + outName);
-    });
-  });
-}
-
-// Assemble des clips déjà au même format, sans réencoder (rapide)
-function concatFast(urls) {
-  return new Promise((resolve, reject) => {
-    const files = urls.map((u) => path.join(VIDEO_DIR, path.basename(u)));
-    const list = path.join(VIDEO_DIR, crypto.randomBytes(6).toString('hex') + '.txt');
-    fs.writeFileSync(list, files.map((f) => "file '" + f.replace(/'/g, "'\\''") + "'").join('\n'));
-    const outName = crypto.randomBytes(8).toString('hex') + '.mp4';
-    const out = path.join(VIDEO_DIR, outName);
-    const args = ['-y', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', '-movflags', '+faststart', out];
-    execFile(FFMPEG, args, { timeout: 180000 }, (err) => {
-      fs.unlink(list, () => {});
-      if (err) return reject(new Error('Assemblage rapide impossible : ' + err.message.split('\n')[0]));
-      resolve('/videos/' + outName);
-    });
-  });
-}
-
-// Assemblage de secours : réencode tout (plus lent). Les clips d'origine sont gardés.
-function concatVertical(urls) {
-  return new Promise((resolve, reject) => {
-    const files = urls.map((u) => path.join(VIDEO_DIR, path.basename(u)));
-    const outName = crypto.randomBytes(8).toString('hex') + '.mp4';
-    const out = path.join(VIDEO_DIR, outName);
-    const args = ['-y'];
-    files.forEach((f) => args.push('-i', f));
-    const parts = files.map((_, i) => '[' + i + ":v]crop='min(iw,ih*9/16)':ih,scale=576:1024,setsar=1,fps=24[v" + i + ']').join(';');
-    const ins = files.map((_, i) => '[v' + i + ']').join('');
-    args.push('-filter_complex', parts + ';' + ins + 'concat=n=' + files.length + ':v=1:a=0[v]',
-      '-map', '[v]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out);
-    execFile(FFMPEG, args, { timeout: 600000 }, (err) => {
-      if (err) return reject(new Error("Assemblage des clips impossible : " + err.message.split('\n')[0]));
-      resolve('/videos/' + outName);
-    });
-  });
-}
-
-async function assemble(clips) {
-  try { return await concatFast(clips); }
-  catch (e) {
-    console.error('[concat]', e.message, '-> assemblage de secours');
-    return concatVertical(clips);
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0806">
+<title>TÉNÉRÉ AI VIDEO</title>
+<style>
+  :root{
+    --noir:#0b0806; --noir2:#15100c; --marron:#3a2818; --marron2:#6b4527;
+    --beige:#e9dbbf; --beige2:#b9a784; --violet:#8b5cf6; --ok:#7fb069; --ko:#e0735c;
+    --r:14px;
+    color-scheme:dark;
   }
-}
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{margin:0;background:var(--noir);color:var(--beige);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    padding:0 max(16px,env(safe-area-inset-left)) 48px max(16px,env(safe-area-inset-right))}
+  .wrap{max-width:560px;margin:0 auto}
+  header{padding:28px 0 18px;text-align:center;border-bottom:1px solid var(--marron)}
+  h1{margin:0;font:700 1.55rem/1.1 Georgia,"Times New Roman",serif;letter-spacing:.14em}
+  h1 span{color:var(--violet)}
+  header p{margin:8px 0 0;color:var(--beige2);font-size:.9rem}
+  h2{font:600 .78rem/1 system-ui,sans-serif;letter-spacing:.14em;text-transform:uppercase;color:var(--beige2);margin:26px 0 10px}
+  .banner{margin:16px 0 0;padding:12px 14px;border-radius:var(--r);background:var(--noir2);border:1px solid var(--marron);font-size:.9rem}
+  .banner.bad{border-color:var(--ko);color:#f3c3b8}
+  .banner b{color:var(--violet)}
+  textarea,input,select{width:100%;background:var(--noir2);color:var(--beige);border:1px solid var(--marron2);border-radius:var(--r);
+    padding:13px 14px;font:inherit}
+  textarea{min-height:120px;resize:vertical}
+  textarea:focus,input:focus,select:focus,button:focus-visible{outline:2px solid var(--violet);outline-offset:2px}
+  label.f{display:block;font-size:.85rem;color:var(--beige2);margin:12px 0 6px}
+  .chips{display:flex;flex-wrap:wrap;gap:8px}
+  .chip{flex:0 0 auto;padding:10px 14px;border-radius:999px;border:1px solid var(--marron2);background:var(--noir2);color:var(--beige);
+    font:inherit;font-size:.92rem;cursor:pointer}
+  .chip[aria-pressed="true"]{background:var(--marron);border-color:var(--violet);box-shadow:inset 0 0 0 1px var(--violet)}
+  .chip:disabled{opacity:.35;cursor:not-allowed}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .grid>div{min-width:0}
+  @media(max-width:380px){.grid{grid-template-columns:1fr}}
+  .check{display:flex;gap:10px;align-items:flex-start;margin-top:14px;font-size:.92rem}
+  .check input{width:auto;margin-top:4px;accent-color:var(--violet)}
+  .btn{display:block;width:100%;padding:15px;border-radius:var(--r);border:1px solid var(--marron2);background:var(--marron);color:var(--beige);
+    font:600 1rem system-ui,sans-serif;cursor:pointer;text-align:center;text-decoration:none}
+  .btn.main{background:linear-gradient(180deg,#8b5cf6,#6d3fe0);border-color:#a687f8;color:#fff;margin-top:20px;font-size:1.08rem}
+  .btn:disabled{opacity:.5;cursor:not-allowed}
+  .row{display:flex;gap:10px;margin-top:10px}
+  .row .btn{flex:1}
+  .hint{font-size:.82rem;color:var(--beige2);margin:6px 0 0}
+  .status{margin-top:20px;padding:14px;border-radius:var(--r);border:1px solid var(--marron);background:var(--noir2);display:none}
+  .status.show{display:block}
+  .status .t{font-weight:600;display:flex;gap:10px;align-items:center}
+  .dot{width:10px;height:10px;border-radius:50%;background:var(--violet);flex:0 0 auto}
+  .status.run .dot{animation:pulse 1s infinite alternate}
+  .status.ok{border-color:var(--ok)} .status.ok .dot{background:var(--ok)}
+  .status.ko{border-color:var(--ko)} .status.ko .dot{background:var(--ko)}
+  .status p{margin:6px 0 0;font-size:.9rem;color:var(--beige2)}
+  @keyframes pulse{from{opacity:.3}to{opacity:1}}
+  @media(prefers-reduced-motion:reduce){.status.run .dot{animation:none}}
+  .player{margin:18px auto 0;width:min(100%,300px);aspect-ratio:9/16;background:#000;border:1px solid var(--marron2);border-radius:var(--r);overflow:hidden;
+    display:flex;align-items:center;justify-content:center;color:var(--beige2);font-size:.85rem;text-align:center;padding:12px}
+  .player video{width:100%;height:100%;object-fit:contain;background:#000}
+  .hist{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+  .hist li button{width:100%;text-align:left;background:var(--noir2);border:1px solid var(--marron);border-radius:var(--r);padding:12px 14px;color:var(--beige);font:inherit;cursor:pointer}
+  .hist small{display:block;color:var(--beige2);margin-top:2px}
+  .hist .st{color:var(--violet)} .hist .st.e{color:var(--ko)}
+  details{margin-top:26px;color:var(--beige2);font-size:.88rem}
+  summary{cursor:pointer;color:var(--beige)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>TÉNÉRÉ <span>AI</span> VIDEO</h1>
+    <p>Écris une scène, reçois une vidéo verticale 9:16</p>
+  </header>
 
-/* ---------- Moteurs ---------- */
+  <div id="banner" class="banner" aria-live="polite">Connexion au serveur…</div>
 
-function friendlyError(err) {
-  const raw = String((err && (err.message || err.detail)) || err || 'Erreur inconnue');
-  if (/^Aucun moteur/.test(raw)) return raw.slice(0, 600);
-  if (/^(Seedance|NovAI)/.test(raw)) return raw.slice(0, 400);
-  if (/quota|ZeroGPU|exceeded/i.test(raw)) {
-    return "Le quota gratuit de calcul GPU est épuisé pour aujourd'hui (Hugging Face). Réessaie demain, ou utilise un autre compte/jeton.";
-  }
-  if (/401|403|token|unauthorized|forbidden/i.test(raw)) {
-    return 'Accès refusé par le moteur : vérifie le jeton (HF_TOKEN ou FAL_KEY) dans Render.';
-  }
-  if (/402|credit|balance|billing|exhausted/i.test(raw)) {
-    return 'Plus de crédits chez le moteur. Utilise le moteur gratuit Hugging Face (HF_TOKEN).';
-  }
-  if (/resolve app config|not found|404|sleeping|runtime error|paused|building/i.test(raw)) {
-    return "Le Space Hugging Face est introuvable, en pause ou en erreur. Change HF_SPACE dans Render ou réessaie plus tard.";
-  }
-  return raw.slice(0, 300);
-}
+  <div id="codeBox" hidden>
+    <h2>Code d'accès</h2>
+    <input id="code" type="password" autocomplete="off" placeholder="Code d'accès">
+  </div>
 
-function withTimeout(promise, ms, label) {
-  let t;
-  const timer = new Promise((_, rej) => { t = setTimeout(() => rej(new Error(label + ' : délai dépassé')), ms); });
-  return Promise.race([promise, timer]).finally(() => clearTimeout(t));
-}
+  <h2>Ta scène</h2>
+  <textarea id="prompt" placeholder="Ex. : Un homme touareg marche au bord d'une rivière, une cascade au loin"></textarea>
 
-// Dernier Space qui a fonctionné : on l'essaie en premier la prochaine fois
-let lastGood = '';
-try { lastGood = fs.readFileSync(path.join(os.tmpdir(), 'tenere-lastgood.txt'), 'utf8').trim(); } catch (e) { /* ignoré */ }
-function rememberGood(space) {
-  lastGood = space;
-  try { fs.writeFileSync(path.join(os.tmpdir(), 'tenere-lastgood.txt'), space); } catch (e) { /* ignoré */ }
-}
+  <h2>Style visuel</h2>
+  <div class="chips" id="styles" role="group" aria-label="Style visuel"></div>
 
-async function saveVideo(url, headers) {
-  // Télécharge la vidéo sur le serveur (3 essais, 2 minutes max chacun).
-  // En dernier recours, renvoie le lien direct du moteur pour que la vidéo reste visible.
-  let lastErr = null;
-  for (let i = 1; i <= 3; i++) {
-    try {
-      const res = await fetch(url, { headers, signal: AbortSignal.timeout(120000) });
-      if (!res.ok) throw new Error('code ' + res.status);
-      const file = crypto.randomBytes(8).toString('hex') + '.mp4';
-      await fsp.writeFile(path.join(VIDEO_DIR, file), Buffer.from(await res.arrayBuffer()));
-      return '/videos/' + file;
-    } catch (e) {
-      lastErr = e;
-      console.error('[video] téléchargement, essai ' + i + ' : ' + (e && e.message ? e.message : e));
-    }
-  }
-  console.error('[video] lien direct utilisé : ' + url);
-  if (/^https:\/\//.test(url)) return url;
-  throw new Error('Téléchargement de la vidéo impossible : ' + (lastErr && lastErr.message));
-}
+  <h2>Durée</h2>
+  <div class="chips" id="durations" role="group" aria-label="Durée"></div>
+  <p class="hint" id="durHint"></p>
 
-async function trySpace(job, space) {
-  const { Client } = await import('@gradio/client');
-  job.message = 'Connexion au moteur (' + space + ')…';
-  const app = await withTimeout(Client.connect(space, { token: HF_TOKEN }), 60000, 'Connexion');
+  <div id="resBox" hidden>
+    <h2>Résolution</h2>
+    <div class="chips" id="resolutions" role="group" aria-label="Résolution"></div>
+    <p class="hint" id="costHint"></p>
+  </div>
 
-  let extra = {};
-  try { extra = process.env.HF_EXTRA ? JSON.parse(process.env.HF_EXTRA) : {}; } catch (e) { /* ignoré */ }
+  <div id="imgBox" hidden>
+    <h2>Image de départ (facultatif)</h2>
+    <p class="hint">Ajoute une image : elle devient la première image de la vidéo (image → vidéo). Sans image, la vidéo est créée à partir du texte seul.</p>
+    <input id="imgFile" type="file" accept="image/png,image/jpeg,image/webp">
+    <div class="row" id="imgPrev" hidden style="margin-top:10px;align-items:center;gap:12px">
+      <img id="imgThumb" alt="Image choisie" style="height:90px;border-radius:10px;border:1px solid var(--marron2)">
+      <button class="btn" id="imgDel" type="button">Retirer l'image</button>
+    </div>
+  </div>
 
-  // Cherche le point d'entrée qui accepte un "prompt"
-  let apiName = HF_API_NAME;
-  let names = null;
-  try {
-    const info = await app.view_api();
-    const eps = info.named_endpoints || {};
-    const list = Object.keys(eps);
-    const wanted = apiName || list.find((n) => (eps[n].parameters || []).some((p) => p.parameter_name === 'prompt'));
-    if (wanted && eps[wanted]) {
-      apiName = wanted;
-      names = (eps[wanted].parameters || []).map((p) => p.parameter_name);
-    }
-  } catch (e) { /* on tentera quand même */ }
-  if (!apiName) apiName = '/generate_video';
+  <h2>Décor</h2>
+  <div class="chips" id="scenesPick" role="group" aria-label="Décor"></div>
 
-  // Valeurs connues, selon le nom des paramètres de ce Space
-  const known = {
-    image: null, input_image: null, image_input: null,
-    prompt: job.prompt,
-    negative_prompt: NEGATIVE,
-    duration: job.duration, duration_seconds: job.duration,
-    height: HF_HEIGHT, width: HF_WIDTH,
-    enhance_prompt: false,
-    randomize_seed: true,
-    seed: Math.floor(Math.random() * 1000000)
+  <h2>Mode de vie touareg</h2>
+  <div class="chips" id="lifePick" role="group" aria-label="Mode de vie touareg"></div>
+
+  <h2>Composer la scène</h2>
+  <div class="grid">
+    <div><label class="f" for="char">Personnage</label><select id="char"></select></div>
+    <div><label class="f" for="move">Mouvement</label><select id="move"></select></div>
+    <div><label class="f" for="env">Environnement</label><select id="env"></select></div>
+    <div><label class="f" for="cam">Caméra</label><select id="cam"></select></div>
+  </div>
+  <label class="check"><input type="checkbox" id="hide" checked> <span>Chèche touareg indigo sur la tête du personnage</span></label>
+
+  <button class="btn" id="improve" type="button" style="margin-top:20px">✨ Améliorer mon prompt</button>
+
+  <label class="f" for="final" style="margin-top:16px">Prompt envoyé au moteur (modifiable)</label>
+  <textarea id="final" placeholder="Clique sur « Améliorer mon prompt » ou écris directement ici."></textarea>
+  <p class="hint">Les moteurs vidéo comprennent mieux l'anglais : le prompt amélioré est donc écrit en anglais. Tu peux le modifier. Avec le moteur gratuit NovAI, il est volontairement court (500 caractères maximum).</p>
+
+  <button class="btn main" id="go" type="button">Générer la vidéo</button>
+
+  <div id="storyBox" hidden>
+    <h2>Mode histoire</h2>
+    <p class="hint">Écris ton histoire scène par scène : chaque scène devient un clip de 5 s, puis tout est assemblé en une seule vidéo (jusqu'à 10 scènes = 50 s). Le style, le personnage et la caméra choisis plus haut sont appliqués à chaque scène. Attention : le moteur gratuit permet environ 10 clips par jour.</p>
+    <div id="scenes"></div>
+    <div class="row" style="gap:10px;margin-top:10px">
+      <button class="btn" id="addScene" type="button">+ Ajouter une scène</button>
+    </div>
+    <button class="btn main" id="goStory" type="button" style="margin-top:12px">Générer l'histoire</button>
+  </div>
+
+  <div class="status" id="status" role="status" aria-live="polite">
+    <div class="t"><span class="dot"></span><span id="stTitle"></span></div>
+    <p id="stMsg"></p>
+  </div>
+
+  <div class="player" id="player">L'aperçu apparaîtra ici</div>
+  <div class="row" id="actions" hidden>
+    <a class="btn" id="dl" href="#">⬇ Télécharger</a>
+  </div>
+
+  <h2>Historique</h2>
+  <ul class="hist" id="hist"></ul>
+  <p class="hint" id="histEmpty">Aucune création pour le moment.</p>
+
+  <details>
+    <summary>Bon à savoir</summary>
+    <p>Les vidéos sont gardées environ 6 heures sur le serveur : télécharge celles que tu veux conserver. L'historique est enregistré dans ce navigateur uniquement.</p>
+    <p>Avec Seedance, une vidéo prend en général 1 à 5 minutes et est facturée sur le compte BytePlus du site. Avec le moteur gratuit, le quota de calcul est limité par jour.</p>
+  </details>
+</div>
+
+<script>
+(function(){
+  'use strict';
+  var $ = function(id){ return document.getElementById(id); };
+
+  var STYLES = {
+    touareg:{ label:'Touareg 3D', en:'3D animated film, Tuareg Sahara style, breathtaking lush landscapes, indigo veils and flowing robes, silver jewelry, warm golden light, soft mist, cinematic, highly detailed' },
+    paradis:{ label:'Paradis sur terre 3D', en:'3D animated film, breathtaking paradise landscape, lush vibrant nature, golden hour light, soft mist, cinematic wide shot, peaceful majestic atmosphere' },
+    cartoon:{ label:'Dessin animé 2D', en:'2D cartoon animation, bold outlines, flat vivid colors, smooth fluid motion' },
+    cine:   { label:'Cinéma réaliste', en:'photorealistic cinematic film look, 35mm anamorphic lens, shallow depth of field, natural film grain' },
+    hist:   { label:'Animation historique', en:'historical animated epic in illustrated storybook style, rich period costumes and architecture, painterly textures' },
+    doc:    { label:'Style documentaire', en:'documentary style, natural light, handheld realism, authentic textures and locations' },
+    d3:     { label:'Animation 3D', en:'high-quality 3D animation, stylized 3D render, detailed cloth simulation, volumetric light' }
   };
-  const params = {};
-  for (const k of Object.keys(known)) if (!names || names.includes(k)) params[k] = known[k];
-  Object.assign(params, extra);
-  console.log('[hf] ' + space + ' ' + apiName + ' paramètres : ' + Object.keys(params).join(', '));
+  var SCENES = [
+    ['','Libre',''],
+    ['oasis','🌴 Oasis turquoise','a hidden oasis with crystal clear turquoise water, tall palm trees, colorful flowers, birds flying'],
+    ['falls','💧 Cascade géante','a giant waterfall falling from red rocky cliffs into a lush green valley, rainbow in the mist'],
+    ['valley','🌿 Vallée verte','an endless green valley with rivers, wildflowers and gentle hills, sunlight through the clouds'],
+    ['river','🛶 Grand fleuve','a wide calm river at sunrise, wooden boats, reeds and palm trees on the banks, golden reflections'],
+    ['baobab','🌳 Forêt de baobabs','an ancient forest of giant baobab trees, rays of light through the leaves, butterflies'],
+    ['lake','✨ Lac sous les étoiles','a calm lake under a sky full of stars and the Milky Way, fireflies glowing'],
+    ['peaks','🏔 Montagnes et nuages','majestic mountains above a sea of clouds at sunrise'],
+    ['desert','🏜 Dunes du Ténéré','vast golden Sahara dunes under a pale giant sun'],
+    ['caravan','🐪 Caravane','a caravan of camels with leather saddles crossing the desert at sunset'],
+    ['camp','⛺ Camp touareg','a Tuareg nomad camp with leather tents and a campfire at dusk'],
+    ['city','🧱 Cité en terre','an ancient Sahel city of mud-brick houses and a great earthen mosque with wooden beams']
+  ];
+  var LIFE = [
+    ['','Aucun',''],
+    ['tea','🫖 Thé à la menthe','pouring mint tea from high above into small glasses, sitting on a woven mat'],
+    ['camel','🐪 Soigne ses chameaux','gently caring for his camels, adjusting a leather saddle'],
+    ['ride','🏇 Voyage à dos de chameau','riding a camel slowly across the land'],
+    ['well','🪣 Puise l\'eau au puits','drawing water from a desert well with a rope and leather bucket'],
+    ['tent','⛺ Monte la tente','setting up a nomad leather tent with wooden poles'],
+    ['fire','🔥 Veillée autour du feu','sitting by a campfire with elders, sharing stories'],
+    ['craft','⚒ Artisan forgeron','a craftsman hammering silver jewelry by a small fire'],
+    ['pray','🤲 Prière à l\'aube','kneeling in prayer on the sand at dawn, seen from behind'],
+    ['read','📜 Lit un manuscrit','reading an old manuscript in the shade'],
+    ['herd','🐐 Garde le troupeau','guiding a herd of goats to a water point'],
+    ['stars','🌌 Se repère aux étoiles','looking up at the stars to find the way at night']
+  ];
+  var CHARS = [
+    ['','Libre',''],
+    ['tuareg','Homme touareg (chèche indigo)','a tall Tuareg man, indigo tagelmust veil covering the face, flowing white robe, silver necklace'],
+    ['trav','Voyageur drapé','a traveler in a long flowing cloak and wrap'],
+    ['rider','Cavalier sur son cheval','a rider on a galloping horse'],
+    ['warr','Guerrier en armure légère','a warrior in light period armor with a flowing cape'],
+    ['sage','Sage âgé','an elderly wise man with a staff'],
+    ['group','Groupe de voyageurs','a small group of travelers walking in a line'],
+    ['child','Enfant','a young child in simple clothes']
+  ];
+  var MOVES = [
+    ['','Libre',''],
+    ['walk','Marche d\'un pas lent','walking steadily with natural body sway and footsteps kicking up sand'],
+    ['run','Course','running with powerful strides, cloak streaming behind'],
+    ['gallop','Galop','galloping with the horse\'s mane and cloak whipping in the wind'],
+    ['turn','Se tourne et regarde autour','stopping, turning the head and body slowly, scanning the horizon'],
+    ['raise','Lève le bras et pointe l\'horizon','raising an arm and pointing to the horizon, expressive hand gestures'],
+    ['speak','Parle avec des gestes','speaking with animated hand and arm gestures, head nods and shoulder movement']
+  ];
+  var ENVS = [
+    ['','Libre',''],
+    ['wind','Vent et sable qui vole','wind blowing sand across the ground, clothes and fabric rippling'],
+    ['rain','Pluie','steady rain with splashes and wet reflections'],
+    ['fire','Feu et braises','flickering fire with drifting embers and dancing shadows'],
+    ['cloud','Nuages qui défilent','clouds drifting across the sky, shifting light and shadow on the landscape'],
+    ['mist','Brume qui se déplace','slow-moving mist rolling through the scene'],
+    ['sunset','Coucher de soleil','sun slowly setting, light color shifting from gold to deep orange']
+  ];
+  var CAMS = [
+    ['','Libre',''],
+    ['track','Travelling suivi','smooth tracking shot following the character'],
+    ['zoom','Zoom lent','slow cinematic push-in'],
+    ['pan','Panoramique','wide slow pan revealing the landscape'],
+    ['drone','Plan aérien','sweeping aerial drone shot descending toward the character'],
+    ['orbit','Rotation autour','camera slowly orbiting around the character']
+  ];
 
-  const sub = app.submit(apiName, params);
-  const deadline = Date.now() + 15 * 60 * 1000; // 15 minutes maximum par Space
-  for await (const msg of sub) {
-    if (Date.now() > deadline) { try { sub.cancel(); } catch (e) { /* ignoré */ } throw new Error('Génération trop longue'); }
-    if (msg.type === 'status') {
-      if (msg.stage === 'error') throw new Error(msg.message || 'Erreur du moteur');
-      if (msg.stage === 'pending') {
-        job.message = typeof msg.position === 'number'
-          ? 'File d\'attente chez le moteur : position ' + (msg.position + 1)
-          : 'En attente d\'un processeur graphique…';
-      } else if (msg.stage === 'generating') {
-        job.message = 'Génération en cours chez le moteur…';
+  var state = { scenes:['',''], style:'touareg', decor:'oasis', life:'', duration:5, resolution:'720p', image:null, status:null, history:[], current:null, busy:false };
+
+  function fill(sel, list){
+    list.forEach(function(o){ var e=document.createElement('option'); e.value=o[0]; e.textContent=o[1]; sel.appendChild(e); });
+  }
+  fill($('char'),CHARS); $('char').value='tuareg'; fill($('move'),MOVES); fill($('env'),ENVS); fill($('cam'),CAMS);
+
+  function pick(list, key){ for (var i=0;i<list.length;i++) if (list[i][0]===key) return list[i][2]; return ''; }
+
+  function chips(box, items, current, onPick){
+    box.innerHTML='';
+    items.forEach(function(it){
+      var b=document.createElement('button');
+      b.type='button'; b.className='chip'; b.textContent=it.label;
+      b.setAttribute('aria-pressed', String(it.value===current));
+      if (it.disabled) b.disabled=true;
+      b.addEventListener('click', function(){ onPick(it.value); });
+      box.appendChild(b);
+    });
+  }
+  function renderStyles(){
+    chips($('styles'), Object.keys(STYLES).map(function(k){ return {value:k,label:STYLES[k].label}; }), state.style, function(v){ state.style=v; renderStyles(); });
+  }
+  function renderDecors(){
+    chips($('scenesPick'), SCENES.map(function(s){ return {value:s[0],label:s[1]}; }), state.decor, function(v){ state.decor=v; renderDecors(); });
+  }
+  function renderLife(){
+    chips($('lifePick'), LIFE.map(function(s){ return {value:s[0],label:s[1]}; }), state.life, function(v){ state.life=v; renderLife(); });
+  }
+  function renderDurations(){
+    var max = state.status ? state.status.maxDuration : 10;
+    var list = (state.status && state.status.durations) || [5,10,15];
+    if (list.indexOf(state.duration)<0) state.duration = list[0];
+    chips($('durations'), list.map(function(d){ return {value:d,label:d+' s',disabled:d>max}; }), state.duration, function(v){ state.duration=v; renderDurations(); renderRes(); });
+    $('durHint').textContent = max < 15 ? 'Le moteur actuel permet jusqu\'à '+max+' secondes par vidéo.' : '';
+  }
+  function renderRes(){
+    var rs = (state.status && state.status.resolutions) || [];
+    $('resBox').hidden = !rs.length;
+    if (!rs.length) return;
+    if (rs.indexOf(state.resolution)<0) state.resolution = rs.indexOf('720p')>-1 ? '720p' : rs[0];
+    chips($('resolutions'), rs.map(function(r){ return {value:r,label:r}; }), state.resolution, function(v){ state.resolution=v; renderRes(); });
+    var c = state.status.costEstimate && state.status.costEstimate[state.resolution] && state.status.costEstimate[state.resolution][state.duration];
+    $('costHint').textContent = c ? 'Coût estimé de cette vidéo : environ '+c.toFixed(2)+' $ (facturé seulement si la vidéo réussit).' : '';
+  }
+
+  /* ---- Mode histoire ---- */
+  function renderScenes(){
+    var box=$('scenes'), max=(state.status&&state.status.maxScenes)||10;
+    box.innerHTML='';
+    state.scenes.forEach(function(t,i){
+      var w=document.createElement('div'); w.style.marginTop='10px';
+      var l=document.createElement('label'); l.className='f'; l.textContent='Scène '+(i+1);
+      var ta=document.createElement('textarea'); ta.style.minHeight='70px'; ta.value=t;
+      ta.placeholder='Ex. : Le voyageur lève la tête et regarde la cité au loin';
+      ta.addEventListener('input', function(){ state.scenes[i]=ta.value; updateStoryBtn(); });
+      w.appendChild(l); w.appendChild(ta);
+      if (state.scenes.length>2){
+        var d=document.createElement('button'); d.type='button'; d.className='btn'; d.textContent='Retirer la scène '+(i+1); d.style.marginTop='6px';
+        d.addEventListener('click', function(){ state.scenes.splice(i,1); renderScenes(); });
+        w.appendChild(d);
       }
-    } else if (msg.type === 'data') {
-      const first = Array.isArray(msg.data) ? msg.data[0] : msg.data;
-      const url = first && (first.url || (first.video && first.video.url));
-      if (!url) throw new Error("Le moteur n'a renvoyé aucune vidéo.");
-      job.message = 'Récupération de la vidéo…';
-      return saveVideo(url, HF_TOKEN ? { Authorization: 'Bearer ' + HF_TOKEN } : {});
-    }
+      box.appendChild(w);
+    });
+    $('addScene').disabled = state.scenes.length>=max;
+    updateStoryBtn();
   }
-  throw new Error("Le moteur s'est arrêté sans résultat.");
-}
+  function filledScenes(){ return state.scenes.map(function(x){return x.trim();}).filter(function(x){return x.length>=5;}); }
+  function updateStoryBtn(){
+    var n=filledScenes().length;
+    $('goStory').textContent = n>=2 ? 'Générer l\'histoire ('+n+' scènes ≈ '+(n*5)+' s)' : 'Générer l\'histoire';
+  }
+  $('addScene').addEventListener('click', function(){ if(state.scenes.length<10){ state.scenes.push(''); renderScenes(); } });
+  function scenePrompt(text){
+    var st=STYLES[state.style];
+    var p=[st.en.split(',').slice(0,3).join(',')+'.'];
+    if ($('hide').checked) p.push('The man wears an indigo Tuareg tagelmust turban and veil.');
+    var who=pick(CHARS,$('char').value); if(who) p.push(who+'.');
+    p.push(text.replace(/[.\s]+$/,'')+'.');
+    p.push((pick(CAMS,$('cam').value)||'slow cinematic camera')+', warm golden light.');
+    return p.join(' ').slice(0,495);
+  }
+  $('goStory').addEventListener('click', function(){
+    if (state.busy) return;
+    var list=filledScenes();
+    if (list.length<2){ setStatus('ko','Scènes manquantes','Écris au moins 2 scènes.'); return; }
+    var code=$('code').value;
+    try{ if(code) sessionStorage.setItem('tenere_code',code); }catch(e){}
+    state.busy=true; $('go').disabled=true; $('goStory').disabled=true; $('go').textContent='Génération en cours…';
+    $('actions').hidden=true; $('player').textContent='Génération en cours…';
+    setStatus('run','Envoi de l\'histoire…','');
+    fetch('/api/generate',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({scenes:list.map(scenePrompt),code:code,style:state.style})})
+    .then(function(r){ return r.json().then(function(j){ return {ok:r.ok,j:j}; }); })
+    .then(function(res){
+      if(!res.ok) throw new Error(res.j.error||'Erreur');
+      var meta={id:res.j.id,prompt:list.join(' / '),title:'Histoire : '+list[0],style:STYLES[state.style].label,duration:list.length*5};
+      try{ localStorage.setItem('tenere_job', JSON.stringify(meta)); }catch(e){}
+      poll(meta);
+    })
+    .catch(function(e){ setStatus('ko','Génération échouée',e.message); $('player').textContent='Aucune vidéo'; finish(); });
+  });
 
-// Cherche sur Hugging Face des Spaces de génération vidéo qui tournent réellement en ce moment
-async function discoverSpaces(skip) {
-  const out = [];
-  for (const q of ['text to video wan', 'ltx video', 'text-to-video']) {
-    try {
-      const url = 'https://huggingface.co/api/spaces?search=' + encodeURIComponent(q) +
-        '&sort=likes&direction=-1&limit=40&expand[]=runtime&expand[]=sdk';
-      const res = await fetch(url, { headers: HF_TOKEN ? { Authorization: 'Bearer ' + HF_TOKEN } : {} });
-      if (!res.ok) continue;
-      const list = await res.json();
-      for (const s of list) {
-        const stage = s.runtime && s.runtime.stage;
-        const bad = /i2v-only|img2vid|image-to-video|upscal|audio|lora-train/i.test(s.id);
-        if (stage === 'RUNNING' && (!s.sdk || s.sdk === 'gradio') && !bad && !skip.includes(s.id) && !out.includes(s.id)) out.push(s.id);
+  /* ---- Image de départ ---- */
+  $('imgFile').addEventListener('change', function(){
+    var f=this.files && this.files[0]; if(!f) return;
+    if (!/^image\/(png|jpeg|webp)$/.test(f.type)){ setStatus('ko','Image non valide','Choisis un fichier PNG, JPG ou WebP.'); this.value=''; return; }
+    var img=new Image(), url=URL.createObjectURL(f);
+    img.onload=function(){
+      // réduit l'image (max 1280 px) et la convertit en JPEG pour un envoi léger
+      var sc=Math.min(1,1280/Math.max(img.width,img.height)), c=document.createElement('canvas');
+      c.width=Math.round(img.width*sc); c.height=Math.round(img.height*sc);
+      c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+      state.image=c.toDataURL('image/jpeg',0.88);
+      $('imgThumb').src=state.image; $('imgPrev').hidden=false; URL.revokeObjectURL(url);
+    };
+    img.onerror=function(){ setStatus('ko','Image illisible','Essaie une autre image.'); URL.revokeObjectURL(url); };
+    img.src=url;
+  });
+  $('imgDel').addEventListener('click', function(){ state.image=null; $('imgFile').value=''; $('imgPrev').hidden=true; });
+
+  /* ---- Générateur intelligent de prompts ---- */
+  function improveShort(){
+    var user = $('prompt').value.trim(), st = STYLES[state.style];
+    var where = pick(SCENES,state.decor);
+    var core = [pick(CHARS,$('char').value), pick(LIFE,state.life), pick(MOVES,$('move').value), where ? 'in ' + where : ''].filter(Boolean).join(', ');
+    var p = [];
+    if ($('hide').checked && $('char').value!=='tuareg') p.push('The man wears an indigo Tuareg tagelmust turban and veil.');
+    p.push(st.en.split(',').slice(0,3).join(',') + '.');
+    if (core) p.push(core + '.');
+    if (user) p.push(user.replace(/[.\s]+$/,'') + '.');
+    p.push('Continuous natural movement, ' + (pick(CAMS,$('cam').value) || 'slow cinematic camera') + ', warm golden light.');
+    $('final').value = p.join(' ').slice(0,495);
+  }
+  function improve(){
+    if (state.status && state.status.engine==='novai') return improveShort();
+    var user = $('prompt').value.trim();
+    var st = STYLES[state.style];
+    var parts = [];
+    parts.push(st.en + '.');
+    var who = pick(CHARS,$('char').value), where = pick(SCENES,state.decor), act = pick(MOVES,$('move').value);
+    var core = [];
+    if (who) core.push(who);
+    var life = pick(LIFE,state.life); if (life) core.push(life);
+    if (act) core.push(act);
+    if (where) core.push('in ' + where);
+    if (core.length) parts.push(core.join(', ') + '.');
+    if (user) parts.push('Scene description: ' + user.replace(/[.\s]+$/,'') + '.');
+    parts.push('Character motion: continuous natural movement throughout the whole clip, weight shifts, head and eye movement, expressive hand and arm gestures, fabric and cape following the body.');
+    parts.push('Expressions: subtle, emotional, eyes moving and looking around.');
+    var env = pick(ENVS,$('env').value);
+    parts.push('Environment motion: ' + (env || 'wind moving sand and clothing, clouds drifting, light shifting') + '.');
+    var cam = pick(CAMS,$('cam').value);
+    parts.push('Camera: ' + (cam || 'dynamic cinematic movement, smooth tracking and slow push-in') + '.');
+    parts.push('Lighting: warm golden-hour light, long soft shadows, gentle atmospheric haze. Mood: contemplative, epic and reverent.');
+    if ($('hide').checked) parts.push('The character always wears an indigo Tuareg tagelmust turban and veil.');
+    parts.push('Vertical 9:16 composition, one continuous shot, consistent character design and costume, fluid animation in every frame, no still image, no slideshow, no text.');
+    $('final').value = parts.join(' ');
+  }
+  $('improve').addEventListener('click', improve);
+
+  /* ---- Statut serveur ---- */
+  function loadStatus(){
+    return fetch('/api/status').then(function(r){ return r.json(); }).then(function(s){
+      state.status = s;
+      var b = $('banner');
+      if (s.engine==='none'){
+        b.className='banner bad';
+        b.textContent='Aucun moteur vidéo n\'est branché sur le serveur. Ajoute NOVAI_KEY, ARK_API_KEY (Seedance) ou HF_TOKEN dans Render, puis recharge cette page.';
+      } else {
+        b.className='banner';
+        b.innerHTML='Moteur : <b></b> · Vidéos restantes aujourd\'hui : <b></b>';
+        var bs=b.querySelectorAll('b'); bs[0].textContent=s.engineLabel; bs[1].textContent=s.remainingToday+' / '+s.dailyLimit;
       }
-    } catch (e) { /* ignoré */ }
+      $('codeBox').hidden = !s.accessCodeRequired;
+      $('imgBox').hidden = !s.imageToVideo;
+      $('storyBox').hidden = !(s.maxScenes>0); renderScenes();
+      renderDurations(); renderRes();
+    }).catch(function(){
+      var b=$('banner'); b.className='banner bad';
+      b.textContent='Serveur injoignable. S\'il dort (hébergement gratuit), attends 30 secondes et recharge.';
+    });
   }
-  return out;
-}
 
-async function runHf(job) {
-  const errors = [];
-  const tried = [];
-  async function attempt(space) {
-    tried.push(space);
-    try {
-      const url = await trySpace(job, space);
-      rememberGood(space);
-      return { ok: true, url };
-    } catch (err) {
-      const msg = String((err && (err.message || err.detail)) || err);
-      console.error('[hf] ' + space + ' : ' + msg);
-      if (/quota|exceeded/i.test(msg)) throw err; // inutile d'essayer un autre Space
-      errors.push(space + ' : ' + msg.slice(0, 70));
-      return { ok: false };
-    }
+  /* ---- Statut visuel ---- */
+  function setStatus(kind, title, msg){
+    var s=$('status'); s.className='status show '+kind;
+    $('stTitle').textContent=title; $('stMsg').textContent=msg||'';
   }
-  const order = lastGood ? [lastGood].concat(HF_SPACES.filter((x) => x !== lastGood)) : HF_SPACES;
-  for (const space of order) {
-    const r = await attempt(space);
-    if (r.ok) return r.url;
-  }
-  job.message = 'Recherche d\'un moteur disponible…';
-  const found = (await discoverSpaces(tried)).slice(0, 5);
-  console.log('[hf] Spaces trouvés en fonctionnement : ' + (found.join(', ') || 'aucun'));
-  for (const space of found) {
-    const r = await attempt(space);
-    if (r.ok) return r.url;
-  }
-  throw new Error('Aucun moteur disponible pour le moment. Détail : ' + errors.slice(0, 6).join(' | '));
-}
 
-async function runFal(job) {
-  const { fal } = await import('@fal-ai/client');
-  fal.config({ credentials: FAL_KEY });
-  job.message = 'Génération en cours chez fal…';
-  const result = await fal.subscribe(FAL_MODEL, {
-    input: { prompt: job.prompt, negative_prompt: NEGATIVE, aspect_ratio: '9:16', resolution: '480p' },
-    logs: false,
-    onQueueUpdate: (u) => {
-      if (u.status === 'IN_QUEUE') job.message = 'En file d\'attente chez fal…';
-      if (u.status === 'IN_PROGRESS') job.message = 'Génération en cours chez fal…';
-    }
+  function showVideo(url){
+    var p=$('player'); p.innerHTML='';
+    var v=document.createElement('video');
+    v.controls=true; v.loop=true; v.playsInline=true; v.src=url;
+    v.addEventListener('error', function(){ p.textContent='Cette vidéo a expiré. Génère-la à nouveau.'; $('actions').hidden=true; });
+    p.appendChild(v);
+    $('dl').href=url+(url.indexOf('?')>-1?'&':'?')+'dl=1';
+    $('actions').hidden=false;
+  }
+
+  /* ---- Historique ---- */
+  function loadHist(){ try{ state.history = JSON.parse(localStorage.getItem('tenere_hist')||'[]'); }catch(e){ state.history=[]; } }
+  function saveHist(){ try{ localStorage.setItem('tenere_hist', JSON.stringify(state.history.slice(0,20))); }catch(e){} }
+  function renderHist(){
+    var ul=$('hist'); ul.innerHTML='';
+    $('histEmpty').hidden = state.history.length>0;
+    state.history.forEach(function(h){
+      var li=document.createElement('li'), b=document.createElement('button'); b.type='button';
+      var t=document.createElement('span'); t.textContent=(h.title||'Sans titre').slice(0,70);
+      var s=document.createElement('small');
+      var st=document.createElement('span'); st.className='st'+(h.status==='error'?' e':''); st.textContent=h.status==='done'?'Réussie':'Échouée';
+      s.appendChild(st); s.appendChild(document.createTextNode(' · '+h.style+' · '+h.duration+' s · '+h.date));
+      b.appendChild(t); b.appendChild(s);
+      b.addEventListener('click', function(){
+        $('final').value=h.prompt;
+        if (h.status==='done' && h.videoUrl){ setStatus('ok','Vidéo de l\'historique','Si elle a plus de 6 heures, elle a expiré.'); showVideo(h.videoUrl); }
+        else { setStatus('ko','Génération échouée', h.error||''); }
+        window.scrollTo({top:document.body.scrollHeight*0.35,behavior:'smooth'});
+      });
+      li.appendChild(b); ul.appendChild(li);
+    });
+  }
+  function addHist(entry){ state.history.unshift(entry); saveHist(); renderHist(); }
+
+  /* ---- Génération ---- */
+  function finish(){ state.busy=false; $('goStory').disabled=false; $('go').disabled=false; $('go').textContent='Générer la vidéo'; loadStatus(); }
+
+  $('go').addEventListener('click', function(){
+    if (state.busy) return;
+    if (!$('final').value.trim()) improve();
+    var prompt=$('final').value.trim();
+    if (prompt.length<5){ setStatus('ko','Description manquante','Écris ta scène ci-dessus.'); return; }
+    var code=$('code').value;
+    try{ if(code) sessionStorage.setItem('tenere_code',code); }catch(e){}
+    state.busy=true; $('go').disabled=true; $('go').textContent='Génération en cours…';
+    $('actions').hidden=true; $('player').textContent='Génération en cours…';
+    setStatus('run','Envoi au moteur…','');
+
+    fetch('/api/generate',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({prompt:prompt,duration:state.duration,code:code,style:state.style,resolution:state.resolution,image:state.image})})
+    .then(function(r){ return r.json().then(function(j){ return {ok:r.ok,j:j}; }); })
+    .then(function(res){
+      if(!res.ok) throw new Error(res.j.error||'Erreur');
+      var meta={id:res.j.id,prompt:prompt,title:$('prompt').value.trim()||prompt,style:STYLES[state.style].label,duration:state.duration};
+      try{ localStorage.setItem('tenere_job', JSON.stringify(meta)); }catch(e){}
+      poll(meta);
+    })
+    .catch(function(e){
+      setStatus('ko','Génération échouée',e.message);
+      $('player').textContent='Aucune vidéo';
+      finish();
+    });
   });
-  const url = result && result.data && result.data.video && result.data.video.url;
-  if (!url) throw new Error("fal n'a renvoyé aucune vidéo.");
-  job.message = 'Récupération de la vidéo…';
-  return saveVideo(url, {});
-}
 
-/* ---------- Seedance 2.5 (BytePlus ModelArk) ---------- */
+  function clearJob(){ try{ localStorage.removeItem('tenere_job'); }catch(e){} }
 
-function arkHeaders() {
-  return { 'Content-Type': 'application/json', Authorization: 'Bearer ' + ARK_API_KEY };
-}
-
-async function arkFetch(method, urlPath, body) {
-  const res = await fetch(ARK_BASE_URL + urlPath, {
-    method, headers: arkHeaders(), body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(60000)
-  });
-  const text = await res.text();
-  let json = null;
-  try { json = text ? JSON.parse(text) : {}; } catch (e) { /* réponse non JSON */ }
-  if (!res.ok) {
-    const e = json && (json.error || json);
-    const msg = (e && (e.message || e.code)) || text.slice(0, 200) || ('code ' + res.status);
-    const err = new Error('Seedance (' + res.status + ') : ' + msg);
-    err.status = res.status;
-    throw err;
-  }
-  return json || {};
-}
-
-function arkError(err) {
-  const raw = String((err && err.message) || err);
-  const st = err && err.status;
-  if (st === 401 || /AuthenticationError|api key|apikey/i.test(raw)) return 'Seedance : clé API refusée. Vérifie ARK_API_KEY dans Render.';
-  if (st === 403 || /AccountOverdue|not activated|NotActivated|Forbidden/i.test(raw)) return "Seedance : accès refusé. Le modèle n'est pas activé sur ton compte BytePlus (solde minimum requis) ou ton solde est insuffisant.";
-  if (st === 429 || /RateLimit|Quota/i.test(raw)) return 'Seedance : trop de demandes ou quota atteint. Réessaie dans quelques minutes.';
-  if (/sensitive|moderation|policy|InputTextSensitive|OutputVideoSensitive/i.test(raw)) return 'Seedance a refusé le contenu (modération). Reformule la scène.';
-  return raw.startsWith('Seedance') ? raw.slice(0, 400) : 'Seedance : ' + raw.slice(0, 300);
-}
-
-async function runSeedance(job) {
-  const content = [{ type: 'text', text: (STYLE_PREFIX[job.style] || '') + job.prompt }];
-  if (job.image) content.push({ type: 'image_url', image_url: { url: job.image }, role: 'first_frame' });
-  const body = {
-    model: ARK_MODEL,
-    content,
-    resolution: job.resolution,
-    ratio: job.image ? 'adaptive' : '9:16', // image -> vidéo : le format suit l'image
-    duration: job.duration,
-    generate_audio: false,
-    watermark: false
-  };
-  job.message = job.image ? 'Envoi de ton image à Seedance…' : 'Envoi de la demande à Seedance…';
-  let created;
-  try { created = await arkFetch('POST', '/contents/generations/tasks', body); }
-  catch (e) { throw new Error(arkError(e)); }
-  job.image = null; // libère la mémoire
-  const taskId = created && (created.id || (created.data && created.data.id));
-  if (!taskId) throw new Error("Seedance n'a pas renvoyé d'identifiant de tâche.");
-  console.log('[seedance] tâche ' + taskId + ' créée');
-
-  const started = Date.now();
-  const deadline = started + 20 * 60 * 1000; // 20 minutes maximum
-  let netFails = 0;
-  while (Date.now() < deadline) {
-    await sleep(5000);
-    let t;
-    try {
-      t = await arkFetch('GET', '/contents/generations/tasks/' + encodeURIComponent(taskId));
-      netFails = 0;
-    } catch (e) {
-      // erreurs définitives : on arrête ; erreurs réseau/serveur : on réessaie
-      if (e.status && e.status >= 400 && e.status < 500 && e.status !== 429 && e.status !== 408) throw new Error(arkError(e));
-      if (++netFails >= 12) throw new Error('Seedance : impossible de suivre la génération (' + arkError(e) + ')');
-      continue;
-    }
-    const status = String(t.status || '').toLowerCase();
-    if (status === 'queued') job.message = 'En file d\'attente chez Seedance…';
-    else if (status === 'running') job.message = 'Seedance génère ta vidéo…';
-    else if (status === 'succeeded') {
-      const url = (t.content && t.content.video_url) || t.video_url || (t.data && t.data.video_url);
-      if (!url) throw new Error("Seedance : génération terminée mais sans lien vidéo.");
-      job.message = 'Récupération de la vidéo…';
-      return saveVideo(url, {});
-    } else if (status === 'failed' || status === 'cancelled' || status === 'canceled') {
-      const e = t.error || {};
-      throw new Error(arkError(new Error(e.message || e.code || 'génération échouée')).replace(/^Seedance : /, 'Seedance : génération échouée. '));
-    } else if (status === 'expired') {
-      throw new Error('Seedance : la tâche a expiré. Relance la génération.');
-    }
-  }
-  try { await arkFetch('DELETE', '/contents/generations/tasks/' + encodeURIComponent(taskId)); } catch (e) { /* ignoré */ }
-  throw new Error('Seedance : délai dépassé (20 minutes). Réessaie.');
-}
-
-/* ---------- NovAI (CogVideoX-Flash, gratuit sans carte) ---------- */
-
-async function novaiFetch(method, urlPath, body) {
-  const res = await fetch(NOVAI_BASE_URL + urlPath, {
-    method, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + NOVAI_KEY },
-    body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(60000)
-  });
-  const text = await res.text();
-  let json = {};
-  try { json = text ? JSON.parse(text) : {}; } catch (e) { /* non JSON */ }
-  if (!res.ok) {
-    // On écrit la réponse exacte de NovAI dans les logs Render, pour savoir ce qui bloque vraiment
-    console.error('[novai] ' + method + ' ' + urlPath.split('?')[0] + ' -> code ' + res.status + ' : ' + text.slice(0, 400).replace(/\s+/g, ' '));
-    const e = json && (json.error || json);
-    const isHtml = /^\s*</.test(text);
-    const detail = isHtml ? "le serveur NovAI ne répond pas (il est en panne ou surchargé). Réessaie dans quelques minutes." : ((e && (e.message || e.detail || e.code)) || text.slice(0, 200) || 'erreur');
-    const err = new Error('NovAI (' + res.status + ') : ' + detail);
-    err.status = res.status;
-    throw err;
-  }
-  return json;
-}
-
-function novaiError(e) {
-  const st = e && e.status, raw = String((e && e.message) || e);
-  const detail = raw.replace(/^NovAI \(\d+\) : /, '').slice(0, 200);
-  if (st === 401 || st === 403) return 'NovAI : clé refusée. Vérifie NOVAI_KEY dans Render. Réponse de NovAI : ' + detail;
-  if (st === 429) return 'NovAI : limite atteinte (code 429). Réponse de NovAI : ' + detail;
-  return raw.startsWith('NovAI') ? raw.slice(0, 300) : 'NovAI : ' + raw.slice(0, 280);
-}
-
-async function runNovai(job) {
-  job.message = 'Envoi de la demande à NovAI…';
-  let created;
-  for (let a = 0; ; a++) {
-    try {
-      created = await novaiFetch('POST', '/video/generations', { model: NOVAI_MODEL, prompt: job.prompt.slice(0, 500) });
-      break;
-    } catch (e) {
-      // « Trop de demandes » : souvent une limite par minute. On patiente puis on réessaie.
-      if (e.status === 429 && a < NOVAI_WAITS.length) {
-        job.message = 'NovAI demande de patienter, nouvel essai dans ' + NOVAI_WAITS[a] + ' s…';
-        await sleep(NOVAI_WAITS[a] * 1000);
-        continue;
-      }
-      throw new Error(novaiError(e));
-    }
-  }
-  const id = created && (created.id || created.task_id || (created.data && created.data.id));
-  if (!id) throw new Error("NovAI : pas d'identifiant de tâche reçu.");
-  console.log('[novai] tâche ' + id);
-  const deadline = Date.now() + 15 * 60 * 1000;
-  let fails = 0;
-  while (Date.now() < deadline) {
-    await sleep(5000);
-    let t;
-    try {
-      t = await novaiFetch('GET', '/video/generations/' + encodeURIComponent(id) + '?model=' + encodeURIComponent(NOVAI_MODEL));
-      fails = 0;
-    } catch (e) {
-      if (e.status && e.status >= 400 && e.status < 500 && e.status !== 429) throw new Error(novaiError(e));
-      if (e.status === 429) await sleep(10000); // on ralentit le suivi
-      if (++fails >= 12) throw new Error('NovAI : suivi impossible (' + novaiError(e) + ')');
-      continue;
-    }
-    const st = String(t.status || t.task_status || '').toLowerCase();
-    const url = (t.content && t.content.video_url) || t.video_url || (t.video_result && t.video_result[0] && t.video_result[0].url) || (t.data && t.data.video_url);
-    if (st === 'succeeded' || st === 'success' || st === 'completed') {
-      if (!url) throw new Error('NovAI : terminé mais sans lien vidéo.');
-      job.message = 'Récupération de la vidéo…';
-      return saveVideo(url, {});
-    }
-    if (st === 'failed' || st === 'fail' || st === 'error') {
-      const e = t.error || {};
-      throw new Error('NovAI : génération échouée. ' + String(e.message || t.message || '').slice(0, 200));
-    }
-    job.message = st === 'queued' ? "En file d'attente chez NovAI…" : 'NovAI génère ta vidéo…';
-  }
-  throw new Error('NovAI : délai dépassé (15 minutes). Réessaie.');
-}
-
-// Génère (ou reprend de la mémoire) un clip NovAI au format 9:16 uniforme
-async function novaiClip(job, prompt) {
-  const cached = cachedClip(prompt);
-  if (cached) { console.log('[story] scène déjà faite, reprise'); return { url: cached, fresh: false }; }
-  job.prompt = prompt;
-  const raw = await runNovai(job);
-  job.message = 'Mise au format 9:16…';
-  const url = await normalizeClip(raw);
-  if (url.startsWith('/videos/')) clipCache.set(clipKey(prompt), url);
-  return { url, fresh: true };
-}
-
-async function processQueue() {
-  if (running) return;
-  const job = queue.shift();
-  if (!job) return;
-  running = true;
-  job.status = 'running';
-  job.message = 'Démarrage…';
-  job.startedAt = Date.now();
-  try {
-    if (ENGINE === 'novai' && job.scenes) {
-      const n = job.scenes.length;
-      const clips = [];
-      let failMsg = '';
-      let lastFresh = false;
-      for (let i = 0; i < n; i++) {
-        job.label = 'Scène ' + (i + 1) + '/' + n + ' : ';
-        if (lastFresh && NOVAI_GAP) { job.message = 'Petite pause pour ne pas être bloqué…'; await sleep(NOVAI_GAP); }
-        let ok = false;
-        for (let attempt = 1; attempt <= 2 && !ok; attempt++) {
-          try {
-            const c = await novaiClip(job, job.scenes[i]);
-            clips.push(c.url); lastFresh = c.fresh; ok = true;
-          } catch (e) {
-            failMsg = String((e && e.message) || e);
-            console.error('[story] scène ' + (i + 1) + ' essai ' + attempt + ' : ' + failMsg);
-            if (/limite atteinte|clé refusée/i.test(failMsg)) attempt = 99; // inutile de réessayer tout de suite
-          }
+  function poll(meta){
+    var fails=0;
+    state.busy=true; $('go').disabled=true; $('go').textContent='Génération en cours…';
+    var timer=setInterval(function(){
+      fetch('/api/jobs/'+meta.id).then(function(r){ return r.json(); }).then(function(j){
+        fails=0;
+        if (j.error && !j.status){ var er=new Error(j.error); er.fatal=true; throw er; }
+        var entry={id:meta.id,prompt:meta.prompt,title:meta.title,style:meta.style,duration:meta.duration,date:new Date().toLocaleString('fr-FR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})};
+        if (j.status==='queued'){ setStatus('run','En attente…','Position dans la file : '+(j.position||1)); }
+        else if (j.status==='running'){ setStatus('run','Génération en cours… '+j.elapsed+' s',(j.message||'')+' Tu peux garder cette page ouverte.'); }
+        else if (j.status==='done'){
+          clearInterval(timer); clearJob(); entry.status='done'; entry.videoUrl=j.videoUrl;
+          setStatus('ok','Vidéo prête',j.message&&/partielle/.test(j.message)?j.message:'Tu peux la regarder et la télécharger.'); showVideo(j.videoUrl); addHist(entry); finish();
+        } else if (j.status==='error'){
+          clearInterval(timer); clearJob(); entry.status='error'; entry.error=j.error;
+          setStatus('ko','Génération échouée',j.error); $('player').textContent='Aucune vidéo'; addHist(entry); finish();
         }
-        if (!ok) break;
-      }
-      job.label = '';
-      if (!clips.length) throw new Error(failMsg || 'Aucune scène générée.');
-      if (clips.some((c) => !c.startsWith('/videos/'))) job.videoUrl = clips[0];
-      else if (clips.length === 1) job.videoUrl = clips[0];
-      else {
-        job.message = 'Assemblage des ' + clips.length + ' scènes…';
-        try { job.videoUrl = await assemble(clips); }
-        catch (e) { console.error('[concat]', e.message); job.videoUrl = clips[0]; }
-      }
-      if (clips.length < n) {
-        job.note = clips.length + ' scène(s) sur ' + n + ' terminée(s). Relance la même histoire plus tard : les scènes déjà faites seront gardées. Erreur : ' + failMsg.slice(0, 150);
-      }
-    } else if (ENGINE === 'novai' && job.duration > NOVAI_CLIP) {
-      const n = Math.ceil(job.duration / NOVAI_CLIP);
-      const clips = [];
-      const base = job.prompt;
-      for (let i = 1; i <= n; i++) {
-        job.label = 'Clip ' + i + '/' + n + ' : ';
-        if (i > 1 && NOVAI_GAP) await sleep(NOVAI_GAP);
-        job.prompt = base;
-        const raw = await runNovai(job);
-        clips.push(await normalizeClip(raw));
-      }
-      job.label = '';
-      if (clips.some((c) => !c.startsWith('/videos/'))) job.videoUrl = clips[0];
-      else {
-        job.message = 'Assemblage des ' + n + ' clips…';
-        try { job.videoUrl = await assemble(clips); }
-        catch (e) { console.error('[concat]', e.message); job.videoUrl = clips[0]; }
-      }
-    } else job.videoUrl = ENGINE === 'seedance' ? await runSeedance(job) : ENGINE === 'novai' ? await runNovai(job) : ENGINE === 'fal' ? await runFal(job) : await runHf(job);
-    if (ENGINE !== 'seedance' && !(ENGINE === 'novai' && (job.scenes || job.duration > NOVAI_CLIP))) { job.message = 'Recadrage en 9:16…'; job.videoUrl = await toVertical(job.videoUrl); }
-    job.status = 'done';
-    job.message = job.note ? 'Vidéo partielle prête. ' + job.note : 'Vidéo prête.';
-  } catch (err) {
-    job.status = 'error';
-    job.error = friendlyError(err);
-    usage.count = Math.max(0, usage.count - 1); // échec : on rend le crédit du jour
-    console.error('[job ' + job.id + ']', err && err.message ? err.message : err);
-  } finally {
-    running = false;
-    processQueue();
-  }
-}
-
-/* ---------- HTTP ---------- */
-
-const MIME = {
-  '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8',
-  '.mp4': 'video/mp4', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon'
-};
-
-function sendJson(res, code, obj) {
-  const body = JSON.stringify(obj);
-  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-  res.end(body);
-}
-
-function readBody(req, limit) {
-  limit = limit || 20000;
-  return new Promise((resolve, reject) => {
-    let data = '';
-    req.on('data', (c) => { data += c; if (data.length > limit) { reject(new Error('Requête trop grande')); req.destroy(); } });
-    req.on('end', () => { try { resolve(data ? JSON.parse(data) : {}); } catch (e) { reject(new Error('JSON invalide')); } });
-    req.on('error', reject);
-  });
-}
-
-function serveFile(req, res, dir, rel, extraHeaders) {
-  const full = path.normalize(path.join(dir, rel));
-  if (!full.startsWith(dir + path.sep) && full !== dir) { res.writeHead(403); return res.end('Interdit'); }
-  fs.stat(full, (err, st) => {
-    if (err || !st.isFile()) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Introuvable'); }
-    const type = MIME[path.extname(full).toLowerCase()] || 'application/octet-stream';
-    const headers = Object.assign({ 'Content-Type': type }, extraHeaders || {});
-    const range = req.headers.range;
-    if (type === 'video/mp4' && range) {
-      const m = /bytes=(\d*)-(\d*)/.exec(range);
-      const start = m && m[1] ? parseInt(m[1], 10) : 0;
-      const end = m && m[2] ? Math.min(parseInt(m[2], 10), st.size - 1) : st.size - 1;
-      res.writeHead(206, Object.assign(headers, {
-        'Content-Range': 'bytes ' + start + '-' + end + '/' + st.size,
-        'Accept-Ranges': 'bytes', 'Content-Length': end - start + 1
-      }));
-      return fs.createReadStream(full, { start, end }).pipe(res);
-    }
-    res.writeHead(200, Object.assign(headers, { 'Content-Length': st.size, 'Accept-Ranges': 'bytes' }));
-    fs.createReadStream(full).pipe(res);
-  });
-}
-
-const server = http.createServer(async (req, res) => {
-  try {
-    const url = new URL(req.url, 'http://localhost');
-    const p = decodeURIComponent(url.pathname);
-
-    if (req.method === 'GET' && p === '/api/status') {
-      return sendJson(res, 200, {
-        engine: ENGINE,
-        engineLabel: ENGINE === 'seedance' ? 'Seedance 2.5' + (ARK_FLASH ? ' flash' : '') : ENGINE === 'novai' ? 'NovAI CogVideoX-Flash (gratuit)' : ENGINE === 'hf' ? 'Hugging Face (gratuit)' : ENGINE === 'fal' ? 'fal' : 'aucun',
-        durations: DURATIONS,
-        resolutions: RESOLUTIONS,
-        imageToVideo: ENGINE === 'seedance',
-        maxScenes: ENGINE === 'novai' ? MAX_SCENES : 0,
-        costEstimate: ENGINE === 'seedance' ? Object.fromEntries(RESOLUTIONS.map((r) => [r, Object.fromEntries(DURATIONS.map((d) => [d, Math.round(estimateCost(r, d) * 100) / 100]))])) : null,
-        accessCodeRequired: !!ACCESS_CODE,
-        maxDuration: MAX_DURATION,
-        remainingToday: remainingToday(),
-        dailyLimit: DAILY_LIMIT
+      }).catch(function(e){
+        fails++;
+        if (!(e && e.fatal) && fails<40){
+          setStatus('run','Connexion coupée…','Nouvelle tentative automatique ('+fails+'). Ta vidéo continue de se générer.');
+          return;
+        }
+        clearInterval(timer); clearJob();
+        setStatus('ko','Tâche perdue',(e&&e.fatal)?e.message:'Impossible de joindre le serveur. Recharge la page et réessaie.');
+        $('player').textContent='Aucune vidéo'; finish();
       });
-    }
-
-    if (req.method === 'POST' && p === '/api/generate') {
-      if (ENGINE === 'none') {
-        return sendJson(res, 503, { error: "Aucun moteur vidéo n'est configuré sur le serveur. Ajoute NOVAI_KEY, ARK_API_KEY (Seedance) ou HF_TOKEN dans Render (voir le guide)." });
-      }
-      const body = await readBody(req, 9 * 1024 * 1024);
-      if (ACCESS_CODE && body.code !== ACCESS_CODE) return sendJson(res, 401, { error: "Code d'accès incorrect." });
-      let scenes = null;
-      if (Array.isArray(body.scenes)) {
-        if (ENGINE !== 'novai') return sendJson(res, 400, { error: 'Le mode histoire est disponible avec le moteur NovAI.' });
-        scenes = body.scenes.map((x) => String(x || '').trim().slice(0, 500)).filter((x) => x.length >= 5).slice(0, MAX_SCENES);
-        if (scenes.length < 2) return sendJson(res, 400, { error: 'Écris au moins 2 scènes (5 lettres minimum chacune).' });
-        body.prompt = scenes[0];
-        body.duration = scenes.length * NOVAI_CLIP;
-      }
-      const prompt = String(body.prompt || '').trim().slice(0, 1500);
-      if (prompt.length < 5) return sendJson(res, 400, { error: 'Écris une description un peu plus longue.' });
-      let duration = Math.round(Number(body.duration) || 5);
-      duration = scenes ? scenes.length * NOVAI_CLIP : Math.min(Math.max(duration, ENGINE === 'seedance' ? 4 : 1), MAX_DURATION);
-      const style = body.style === 'cine' ? 'cine' : body.style === 'anime' ? 'anime' : '';
-      let resolution = String(body.resolution || '720p');
-      if (ENGINE === 'seedance' && !RESOLUTIONS.includes(resolution)) resolution = '720p';
-      let image = null;
-      if (body.image) {
-        if (ENGINE !== 'seedance') return sendJson(res, 400, { error: "L'image vers vidéo demande le moteur Seedance." });
-        image = String(body.image);
-        const m = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(image);
-        if (!m) return sendJson(res, 400, { error: 'Image non valide (PNG, JPG ou WebP).' });
-        if (Math.floor(m[2].length * 0.75) > MAX_IMAGE_BYTES) return sendJson(res, 400, { error: 'Image trop lourde (6 Mo maximum).' });
-      }
-      if (remainingToday() <= 0) return sendJson(res, 429, { error: "Limite du site atteinte (" + DAILY_LIMIT + " générations aujourd'hui). Reviens demain." });
-      if (queue.length >= MAX_QUEUE) return sendJson(res, 429, { error: 'Trop de demandes en attente. Réessaie dans quelques minutes.' });
-
-      usage.count += 1;
-      const job = { id: crypto.randomBytes(6).toString('hex'), prompt, scenes, duration, style, resolution, image, status: 'queued', message: 'En attente…', createdAt: Date.now() };
-      jobs.set(job.id, job);
-      queue.push(job);
-      processQueue();
-      return sendJson(res, 202, { id: job.id });
-    }
-
-    if (req.method === 'GET' && p.startsWith('/api/jobs/')) {
-      const job = jobs.get(p.slice('/api/jobs/'.length));
-      if (!job) return sendJson(res, 404, { error: 'Tâche introuvable (le serveur a peut-être redémarré).' });
-      return sendJson(res, 200, {
-        id: job.id, status: job.status, message: (job.label || '') + (job.message || ''), error: job.error || null,
-        videoUrl: job.videoUrl || null, position: queue.indexOf(job) + 1,
-        elapsed: Math.round((Date.now() - (job.startedAt || job.createdAt)) / 1000)
-      });
-    }
-
-    if (req.method === 'GET' && p.startsWith('/videos/')) {
-      const name = p.slice('/videos/'.length);
-      const dl = url.searchParams.get('dl') ? { 'Content-Disposition': 'attachment; filename="tenere-video.mp4"' } : {};
-      return serveFile(req, res, VIDEO_DIR, name, dl);
-    }
-
-    if (req.method === 'GET') {
-      return serveFile(req, res, PUBLIC_DIR, p === '/' ? 'index.html' : p.replace(/^\//, ''));
-    }
-
-    res.writeHead(405); res.end();
-  } catch (err) {
-    sendJson(res, 400, { error: err.message || 'Erreur' });
+    }, 3000);
   }
-});
 
-// Nettoyage : supprime les vidéos et tâches de plus de 6 h
-setInterval(async () => {
-  const limit = Date.now() - 6 * 3600 * 1000;
-  for (const [id, j] of jobs) if (j.createdAt < limit && j.status !== 'running') jobs.delete(id);
-  try {
-    for (const f of await fsp.readdir(VIDEO_DIR)) {
-      const full = path.join(VIDEO_DIR, f);
-      if ((await fsp.stat(full)).mtimeMs < limit) await fsp.unlink(full);
-    }
-  } catch (e) { /* ignoré */ }
-}, 30 * 60 * 1000).unref();
+  // Reprend automatiquement une génération en cours si la page a été rechargée ou mise en veille
+  function resume(){
+    var raw=null; try{ raw=localStorage.getItem('tenere_job'); }catch(e){}
+    if(!raw) return;
+    try{ var meta=JSON.parse(raw); if(meta && meta.id){ setStatus('run','Reprise de ta génération…',''); poll(meta); } }catch(e){ clearJob(); }
+  }
 
-// Une erreur imprévue dans un moteur ne doit jamais arrêter tout le serveur
-process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e && e.message ? e.message : e));
-process.on('uncaughtException', (e) => console.error('[uncaughtException]', e && e.message ? e.message : e));
-
-server.listen(PORT, () => console.log('TÉNÉRÉ AI VIDEO : port ' + PORT + ' | moteur : ' + ENGINE + ' | scènes max : ' + MAX_SCENES + ' | limite du site : ' + DAILY_LIMIT + '/jour'));
-
-
-
-
+  try{ $('code').value=sessionStorage.getItem('tenere_code')||''; }catch(e){}
+  renderStyles(); renderDecors(); renderLife(); renderDurations(); loadHist(); renderHist(); loadStatus(); resume();
+})();
+</script>
+</body>
+</html>
 
 
 
