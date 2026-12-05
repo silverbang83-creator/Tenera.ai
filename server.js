@@ -1,3 +1,4 @@
+
 'use strict';
 /**
  * TÉNÉRÉ AI VIDEO : serveur
@@ -18,9 +19,11 @@
  *   NOVAI_KEY    Clé gratuite NovAI (aiapi-pro.com) : moteur CogVideoX-Flash, sans carte bancaire
  *   NOVAI_MODEL  Modèle NovAI (défaut : cogvideox-flash)
  *   NOVAI_BASE_URL Adresse de l'API (défaut : https://aiapi-pro.com/v1)
+ *   NOVAI_GAP    Pause en secondes entre deux scènes NovAI (défaut : 8), pour ne pas être bloqué
  *   ENGINE       "seedance", "novai", "hf" ou "fal" pour forcer un moteur (sinon choisi automatiquement)
  *   ACCESS_CODE  Code d'accès demandé aux visiteurs (recommandé)
- *   DAILY_LIMIT  Nombre max de vidéos par jour pour tout le site (défaut : 5)
+ *   DAILY_LIMIT  Nombre max de générations par jour pour tout le site (défaut : 50)
+ *   MAX_SCENES   Nombre max de scènes dans une histoire (défaut : 24, soit 2 minutes)
  */
 const http = require('http');
 const fs = require('fs');
@@ -32,7 +35,7 @@ const { execFile } = require('child_process');
 
 const PORT = process.env.PORT || 3000;
 const ACCESS_CODE = process.env.ACCESS_CODE || '';
-const DAILY_LIMIT = parseInt(process.env.DAILY_LIMIT || '5', 10);
+const DAILY_LIMIT = parseInt(process.env.DAILY_LIMIT || '50', 10);
 const HF_TOKEN = process.env.HF_TOKEN || '';
 // Liste de Spaces essayés dans l'ordre (séparés par des virgules). Le premier qui répond est utilisé.
 const HF_SPACES = (process.env.HF_SPACE || 'Wan-AI/Wan-2.2-5B,rahul7star/Wan-2.2-5B,luca115/wan2-2-5b-fast-t2v-i2v-t2i,alexl1973/Wan-2.2-5B')
@@ -49,6 +52,8 @@ const ARK_FLASH = /flash/i.test(ARK_MODEL); // le modèle flash ne gère que 480
 const NOVAI_KEY = process.env.NOVAI_KEY || '';
 const NOVAI_BASE_URL = (process.env.NOVAI_BASE_URL || 'https://aiapi-pro.com/v1').replace(/\/+$/, '');
 const NOVAI_MODEL = process.env.NOVAI_MODEL || 'cogvideox-flash';
+const NOVAI_GAP = Math.max(0, parseInt(process.env.NOVAI_GAP || '8', 10)) * 1000;
+const NOVAI_WAITS = [20, 60, 120]; // attentes (secondes) quand NovAI répond « trop de demandes »
 const ENGINE = (process.env.ENGINE || (ARK_API_KEY ? 'seedance' : NOVAI_KEY ? 'novai' : HF_TOKEN ? 'hf' : FAL_KEY ? 'fal' : 'none')).toLowerCase();
 const MAX_IMAGE_BYTES = 6 * 1024 * 1024; // photo envoyée pour image -> vidéo
 
@@ -59,7 +64,7 @@ fs.mkdirSync(VIDEO_DIR, { recursive: true });
 const MAX_DURATION = ENGINE === 'seedance' ? 15 : ENGINE === 'novai' ? 15 : ENGINE === 'hf' ? 10 : ENGINE === 'fal' ? 5 : 10;
 const RESOLUTIONS = ENGINE === 'seedance' ? (ARK_FLASH ? ['480p', '720p'] : ['480p', '720p', '1080p']) : [];
 const DURATIONS = ENGINE === 'seedance' ? [4, 5, 8, 10, 15] : [5, 10, 15].filter((d) => d <= MAX_DURATION);
-const MAX_SCENES = 10;
+const MAX_SCENES = Math.max(2, parseInt(process.env.MAX_SCENES || '24', 10)); // 24 scènes x 5 s = 2 minutes
 const NOVAI_CLIP = 5; // NovAI fait des clips de 5 s : pour 10 ou 15 s, on en enchaîne plusieurs
 // Prix indicatifs en dollars pour 1 million de jetons (page officielle BytePlus)
 const ARK_PRICE = { '480p': ARK_FLASH ? 7.0 : 10.7, '720p': ARK_FLASH ? 7.0 : 10.7, '1080p': 11.7 };
@@ -86,6 +91,20 @@ function remainingToday() {
   if (usage.day !== today()) usage = { day: today(), count: 0 };
   return Math.max(0, DAILY_LIMIT - usage.count);
 }
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+/* ---------- Mémoire des scènes déjà réussies ---------- */
+// Si une histoire échoue en route, les scènes déjà faites sont gardées.
+// En relançant la même histoire, seules les scènes manquantes sont générées (tant que le serveur ne s'est pas endormi).
+const clipCache = new Map();
+function clipKey(prompt) { return crypto.createHash('sha1').update(NOVAI_MODEL + '|' + prompt).digest('hex'); }
+function cachedClip(prompt) {
+  const k = clipKey(prompt);
+  const u = clipCache.get(k);
+  if (u && fs.existsSync(path.join(VIDEO_DIR, path.basename(u)))) return u;
+  clipCache.delete(k);
+  return null;
+}
 
 /* ---------- Recadrage vertical 9:16 ---------- */
 let FFMPEG = 'ffmpeg';
@@ -109,7 +128,43 @@ function toVertical(videoUrl) {
   });
 }
 
-// Assemble plusieurs clips (déjà téléchargés dans /videos/) en une seule vidéo verticale 9:16
+// Met chaque clip au même format (576x1024, 24 i/s, sans son) dès qu'il arrive :
+// l'assemblage final devient alors rapide et léger, même avec 24 scènes.
+function normalizeClip(videoUrl) {
+  return new Promise((resolve) => {
+    if (!videoUrl || !videoUrl.startsWith('/videos/')) return resolve(videoUrl);
+    const src = path.join(VIDEO_DIR, path.basename(videoUrl));
+    const outName = crypto.randomBytes(8).toString('hex') + '.mp4';
+    const out = path.join(VIDEO_DIR, outName);
+    const args = ['-y', '-i', src, '-an',
+      '-vf', "crop='min(iw,ih*9/16)':ih,scale=576:1024,setsar=1,fps=24",
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out];
+    execFile(FFMPEG, args, { timeout: 120000 }, (err) => {
+      if (err) { console.error('[ffmpeg] mise au format impossible : ' + err.message.split('\n')[0]); return resolve(videoUrl); }
+      fs.unlink(src, () => {});
+      resolve('/videos/' + outName);
+    });
+  });
+}
+
+// Assemble des clips déjà au même format, sans réencoder (rapide)
+function concatFast(urls) {
+  return new Promise((resolve, reject) => {
+    const files = urls.map((u) => path.join(VIDEO_DIR, path.basename(u)));
+    const list = path.join(VIDEO_DIR, crypto.randomBytes(6).toString('hex') + '.txt');
+    fs.writeFileSync(list, files.map((f) => "file '" + f.replace(/'/g, "'\\''") + "'").join('\n'));
+    const outName = crypto.randomBytes(8).toString('hex') + '.mp4';
+    const out = path.join(VIDEO_DIR, outName);
+    const args = ['-y', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', '-movflags', '+faststart', out];
+    execFile(FFMPEG, args, { timeout: 180000 }, (err) => {
+      fs.unlink(list, () => {});
+      if (err) return reject(new Error('Assemblage rapide impossible : ' + err.message.split('\n')[0]));
+      resolve('/videos/' + outName);
+    });
+  });
+}
+
+// Assemblage de secours : réencode tout (plus lent). Les clips d'origine sont gardés.
 function concatVertical(urls) {
   return new Promise((resolve, reject) => {
     const files = urls.map((u) => path.join(VIDEO_DIR, path.basename(u)));
@@ -121,12 +176,19 @@ function concatVertical(urls) {
     const ins = files.map((_, i) => '[v' + i + ']').join('');
     args.push('-filter_complex', parts + ';' + ins + 'concat=n=' + files.length + ':v=1:a=0[v]',
       '-map', '[v]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out);
-    execFile(FFMPEG, args, { timeout: 240000 }, (err) => {
+    execFile(FFMPEG, args, { timeout: 600000 }, (err) => {
       if (err) return reject(new Error("Assemblage des clips impossible : " + err.message.split('\n')[0]));
-      files.forEach((f) => fs.unlink(f, () => {}));
       resolve('/videos/' + outName);
     });
   });
+}
+
+async function assemble(clips) {
+  try { return await concatFast(clips); }
+  catch (e) {
+    console.error('[concat]', e.message, '-> assemblage de secours');
+    return concatVertical(clips);
+  }
 }
 
 /* ---------- Moteurs ---------- */
@@ -376,7 +438,7 @@ async function runSeedance(job) {
   const deadline = started + 20 * 60 * 1000; // 20 minutes maximum
   let netFails = 0;
   while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 5000));
+    await sleep(5000);
     let t;
     try {
       t = await arkFetch('GET', '/contents/generations/tasks/' + encodeURIComponent(taskId));
@@ -417,9 +479,11 @@ async function novaiFetch(method, urlPath, body) {
   let json = {};
   try { json = text ? JSON.parse(text) : {}; } catch (e) { /* non JSON */ }
   if (!res.ok) {
+    // On écrit la réponse exacte de NovAI dans les logs Render, pour savoir ce qui bloque vraiment
+    console.error('[novai] ' + method + ' ' + urlPath.split('?')[0] + ' -> code ' + res.status + ' : ' + text.slice(0, 400).replace(/\s+/g, ' '));
     const e = json && (json.error || json);
     const isHtml = /^\s*</.test(text);
-    const detail = isHtml ? "le serveur NovAI ne répond pas (il est en panne ou surchargé). Réessaie dans quelques minutes." : ((e && (e.message || e.detail)) || text.slice(0, 200) || 'erreur');
+    const detail = isHtml ? "le serveur NovAI ne répond pas (il est en panne ou surchargé). Réessaie dans quelques minutes." : ((e && (e.message || e.detail || e.code)) || text.slice(0, 200) || 'erreur');
     const err = new Error('NovAI (' + res.status + ') : ' + detail);
     err.status = res.status;
     throw err;
@@ -429,29 +493,43 @@ async function novaiFetch(method, urlPath, body) {
 
 function novaiError(e) {
   const st = e && e.status, raw = String((e && e.message) || e);
-  if (st === 401 || st === 403) return 'Seedance/NovAI : clé refusée. Vérifie NOVAI_KEY dans Render.'.replace('Seedance/', '');
-  if (st === 429) return 'NovAI : limite gratuite atteinte (environ 10 vidéos par jour). Réessaie plus tard.';
+  const detail = raw.replace(/^NovAI \(\d+\) : /, '').slice(0, 200);
+  if (st === 401 || st === 403) return 'NovAI : clé refusée. Vérifie NOVAI_KEY dans Render. Réponse de NovAI : ' + detail;
+  if (st === 429) return 'NovAI : limite atteinte (code 429). Réponse de NovAI : ' + detail;
   return raw.startsWith('NovAI') ? raw.slice(0, 300) : 'NovAI : ' + raw.slice(0, 280);
 }
 
 async function runNovai(job) {
   job.message = 'Envoi de la demande à NovAI…';
   let created;
-  try { created = await novaiFetch('POST', '/video/generations', { model: NOVAI_MODEL, prompt: job.prompt.slice(0, 500) }); }
-  catch (e) { throw new Error(novaiError(e)); }
+  for (let a = 0; ; a++) {
+    try {
+      created = await novaiFetch('POST', '/video/generations', { model: NOVAI_MODEL, prompt: job.prompt.slice(0, 500) });
+      break;
+    } catch (e) {
+      // « Trop de demandes » : souvent une limite par minute. On patiente puis on réessaie.
+      if (e.status === 429 && a < NOVAI_WAITS.length) {
+        job.message = 'NovAI demande de patienter, nouvel essai dans ' + NOVAI_WAITS[a] + ' s…';
+        await sleep(NOVAI_WAITS[a] * 1000);
+        continue;
+      }
+      throw new Error(novaiError(e));
+    }
+  }
   const id = created && (created.id || created.task_id || (created.data && created.data.id));
   if (!id) throw new Error("NovAI : pas d'identifiant de tâche reçu.");
   console.log('[novai] tâche ' + id);
   const deadline = Date.now() + 15 * 60 * 1000;
   let fails = 0;
   while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 5000));
+    await sleep(5000);
     let t;
     try {
       t = await novaiFetch('GET', '/video/generations/' + encodeURIComponent(id) + '?model=' + encodeURIComponent(NOVAI_MODEL));
       fails = 0;
     } catch (e) {
       if (e.status && e.status >= 400 && e.status < 500 && e.status !== 429) throw new Error(novaiError(e));
+      if (e.status === 429) await sleep(10000); // on ralentit le suivi
       if (++fails >= 12) throw new Error('NovAI : suivi impossible (' + novaiError(e) + ')');
       continue;
     }
@@ -471,6 +549,18 @@ async function runNovai(job) {
   throw new Error('NovAI : délai dépassé (15 minutes). Réessaie.');
 }
 
+// Génère (ou reprend de la mémoire) un clip NovAI au format 9:16 uniforme
+async function novaiClip(job, prompt) {
+  const cached = cachedClip(prompt);
+  if (cached) { console.log('[story] scène déjà faite, reprise'); return { url: cached, fresh: false }; }
+  job.prompt = prompt;
+  const raw = await runNovai(job);
+  job.message = 'Mise au format 9:16…';
+  const url = await normalizeClip(raw);
+  if (url.startsWith('/videos/')) clipCache.set(clipKey(prompt), url);
+  return { url, fresh: true };
+}
+
 async function processQueue() {
   if (running) return;
   const job = queue.shift();
@@ -484,16 +574,19 @@ async function processQueue() {
       const n = job.scenes.length;
       const clips = [];
       let failMsg = '';
+      let lastFresh = false;
       for (let i = 0; i < n; i++) {
         job.label = 'Scène ' + (i + 1) + '/' + n + ' : ';
-        job.prompt = job.scenes[i];
+        if (lastFresh && NOVAI_GAP) { job.message = 'Petite pause pour ne pas être bloqué…'; await sleep(NOVAI_GAP); }
         let ok = false;
         for (let attempt = 1; attempt <= 2 && !ok; attempt++) {
-          try { clips.push(await runNovai(job)); ok = true; }
-          catch (e) {
+          try {
+            const c = await novaiClip(job, job.scenes[i]);
+            clips.push(c.url); lastFresh = c.fresh; ok = true;
+          } catch (e) {
             failMsg = String((e && e.message) || e);
             console.error('[story] scène ' + (i + 1) + ' essai ' + attempt + ' : ' + failMsg);
-            if (/limite gratuite|clé refusée/i.test(failMsg)) attempt = 99; // inutile de réessayer
+            if (/limite atteinte|clé refusée/i.test(failMsg)) attempt = 99; // inutile de réessayer tout de suite
           }
         }
         if (!ok) break;
@@ -501,25 +594,31 @@ async function processQueue() {
       job.label = '';
       if (!clips.length) throw new Error(failMsg || 'Aucune scène générée.');
       if (clips.some((c) => !c.startsWith('/videos/'))) job.videoUrl = clips[0];
-      else if (clips.length === 1) job.videoUrl = await toVertical(clips[0]);
+      else if (clips.length === 1) job.videoUrl = clips[0];
       else {
         job.message = 'Assemblage des ' + clips.length + ' scènes…';
-        try { job.videoUrl = await concatVertical(clips); }
+        try { job.videoUrl = await assemble(clips); }
         catch (e) { console.error('[concat]', e.message); job.videoUrl = clips[0]; }
       }
-      if (clips.length < n) job.note = clips.length + ' scène(s) sur ' + n + ' terminée(s). La suite a échoué : ' + failMsg.slice(0, 150);
+      if (clips.length < n) {
+        job.note = clips.length + ' scène(s) sur ' + n + ' terminée(s). Relance la même histoire plus tard : les scènes déjà faites seront gardées. Erreur : ' + failMsg.slice(0, 150);
+      }
     } else if (ENGINE === 'novai' && job.duration > NOVAI_CLIP) {
       const n = Math.ceil(job.duration / NOVAI_CLIP);
       const clips = [];
+      const base = job.prompt;
       for (let i = 1; i <= n; i++) {
         job.label = 'Clip ' + i + '/' + n + ' : ';
-        clips.push(await runNovai(job));
+        if (i > 1 && NOVAI_GAP) await sleep(NOVAI_GAP);
+        job.prompt = base;
+        const raw = await runNovai(job);
+        clips.push(await normalizeClip(raw));
       }
       job.label = '';
       if (clips.some((c) => !c.startsWith('/videos/'))) job.videoUrl = clips[0];
       else {
         job.message = 'Assemblage des ' + n + ' clips…';
-        try { job.videoUrl = await concatVertical(clips); }
+        try { job.videoUrl = await assemble(clips); }
         catch (e) { console.error('[concat]', e.message); job.videoUrl = clips[0]; }
       }
     } else job.videoUrl = ENGINE === 'seedance' ? await runSeedance(job) : ENGINE === 'novai' ? await runNovai(job) : ENGINE === 'fal' ? await runFal(job) : await runHf(job);
@@ -634,7 +733,7 @@ const server = http.createServer(async (req, res) => {
         if (!m) return sendJson(res, 400, { error: 'Image non valide (PNG, JPG ou WebP).' });
         if (Math.floor(m[2].length * 0.75) > MAX_IMAGE_BYTES) return sendJson(res, 400, { error: 'Image trop lourde (6 Mo maximum).' });
       }
-      if (remainingToday() <= 0) return sendJson(res, 429, { error: "Limite du jour atteinte (" + DAILY_LIMIT + " vidéos). Reviens demain." });
+      if (remainingToday() <= 0) return sendJson(res, 429, { error: "Limite du site atteinte (" + DAILY_LIMIT + " générations aujourd'hui). Reviens demain." });
       if (queue.length >= MAX_QUEUE) return sendJson(res, 429, { error: 'Trop de demandes en attente. Réessaie dans quelques minutes.' });
 
       usage.count += 1;
@@ -687,8 +786,7 @@ setInterval(async () => {
 process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e && e.message ? e.message : e));
 process.on('uncaughtException', (e) => console.error('[uncaughtException]', e && e.message ? e.message : e));
 
-server.listen(PORT, () => console.log('TÉNÉRÉ AI VIDEO : port ' + PORT + ' | moteur : ' + ENGINE));
-
+server.listen(PORT, () => console.log('TÉNÉRÉ AI VIDEO : port ' + PORT + ' | moteur : ' + ENGINE + ' | scènes max : ' + MAX_SCENES + ' | limite du site : ' + DAILY_LIMIT + '/jour'));
 
 
 
