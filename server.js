@@ -1,4 +1,3 @@
-
 'use strict';
 /**
  * TÉNÉRÉ AI VIDEO : serveur
@@ -21,6 +20,7 @@
  *   NOVAI_BASE_URL Adresse de l'API (défaut : https://aiapi-pro.com/v1)
  *   NOVAI_GAP    Pause en secondes entre deux scènes NovAI (défaut : 8), pour ne pas être bloqué
  *   ENGINE       "seedance", "novai", "hf" ou "fal" pour forcer un moteur (sinon choisi automatiquement)
+ *   FALLBACK     Mettre "off" pour désactiver la bascule NovAI -> Wan 2.2 (Hugging Face)
  *   ACCESS_CODE  Code d'accès demandé aux visiteurs (recommandé)
  *   DAILY_LIMIT  Nombre max de générations par jour pour tout le site (défaut : 50)
  *   MAX_SCENES   Nombre max de scènes dans une histoire (défaut : 24, soit 2 minutes)
@@ -501,7 +501,7 @@ function novaiError(e) {
   return raw.startsWith('NovAI') ? raw.slice(0, 300) : 'NovAI : ' + raw.slice(0, 280);
 }
 
-async function runNovai(job) {
+async function runNovaiOnly(job) {
   job.message = 'Envoi de la demande à NovAI…';
   let created;
   for (let a = 0; ; a++) {
@@ -510,7 +510,8 @@ async function runNovai(job) {
       break;
     } catch (e) {
       // « Trop de demandes » : souvent une limite par minute. On patiente puis on réessaie.
-      if (e.status === 429 && a < NOVAI_WAITS.length) {
+      // Si Wan 2.2 (HF_TOKEN) est disponible, on n'attend qu'une fois avant de basculer.
+      if (e.status === 429 && a < (HF_TOKEN ? 1 : NOVAI_WAITS.length)) {
         job.message = 'NovAI demande de patienter, nouvel essai dans ' + NOVAI_WAITS[a] + ' s…';
         await sleep(NOVAI_WAITS[a] * 1000);
         continue;
@@ -549,6 +550,23 @@ async function runNovai(job) {
     job.message = st === 'queued' ? "En file d'attente chez NovAI…" : 'NovAI génère ta vidéo…';
   }
   throw new Error('NovAI : délai dépassé (15 minutes). Réessaie.');
+}
+
+// NovAI d'abord ; s'il échoue (limite de 5/jour, panne...), on bascule sur Wan 2.2 (Hugging Face)
+async function runNovai(job) {
+  try { return await runNovaiOnly(job); }
+  catch (e) {
+    if (!HF_TOKEN || process.env.FALLBACK === 'off') throw e;
+    console.error('[novai] échec, bascule sur Wan 2.2 : ' + String((e && e.message) || e).slice(0, 200));
+    const prompt = job.prompt, dur = job.duration;
+    job.message = 'NovAI indisponible, bascule sur Wan 2.2…';
+    job.duration = 5;
+    try { return await runHf(job); }
+    catch (e2) {
+      throw new Error('NovAI : ' + String((e && e.message) || e).replace(/^NovAI( \(\d+\))? ?: ?/, '').slice(0, 150) + ' | Wan 2.2 : ' + String((e2 && e2.message) || e2).slice(0, 150));
+    }
+    finally { job.duration = dur; job.prompt = prompt; }
+  }
 }
 
 // Génère (ou reprend de la mémoire) un clip NovAI au format 9:16 uniforme
@@ -693,7 +711,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/status') {
       return sendJson(res, 200, {
         engine: ENGINE,
-        engineLabel: ENGINE === 'seedance' ? 'Seedance 2.5' + (ARK_FLASH ? ' flash' : '') : ENGINE === 'novai' ? 'NovAI CogVideoX-Flash (gratuit)' : ENGINE === 'hf' ? 'Hugging Face (gratuit)' : ENGINE === 'fal' ? 'fal' : 'aucun',
+        engineLabel: ENGINE === 'seedance' ? 'Seedance 2.5' + (ARK_FLASH ? ' flash' : '') : ENGINE === 'novai' ? 'NovAI CogVideoX-Flash (gratuit)' + (HF_TOKEN && process.env.FALLBACK !== 'off' ? ' + secours Wan 2.2' : '') : ENGINE === 'hf' ? 'Hugging Face (gratuit)' : ENGINE === 'fal' ? 'fal' : 'aucun',
         durations: DURATIONS,
         resolutions: RESOLUTIONS,
         imageToVideo: ENGINE === 'seedance',
@@ -789,14 +807,3 @@ process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e 
 process.on('uncaughtException', (e) => console.error('[uncaughtException]', e && e.message ? e.message : e));
 
 server.listen(PORT, () => console.log('TÉNÉRÉ AI VIDEO : port ' + PORT + ' | moteur : ' + ENGINE + ' | scènes max : ' + MAX_SCENES + ' | limite du site : ' + DAILY_LIMIT + '/jour'));
-
-
-
-
-
-
-
-
-
-
-
